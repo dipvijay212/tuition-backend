@@ -137,15 +137,20 @@ export async function putFile(bucket: Bucket, p: string, data: Buffer, upsert = 
   const previous = upsert ? ((await stat(full).catch(() => null))?.size ?? 0) : 0;
   if (inst) await assertQuota(inst, data.length - previous);
 
-  // 1. Write to local storage
-  await mkdir(path.dirname(full), { recursive: true });
-  await writeFile(full, data, { flag: upsert ? "w" : "wx" });
-
-  // 2. Upload to Cloudinary
+  // 1. Upload to Cloudinary first when configured (required for persistent storage on serverless hosts)
   if (env.cloudinary.enabled) {
-    await uploadToCloudinary(bucket, p, data).catch((e) => {
-      console.error("[storage] Cloudinary upload error:", e);
-    });
+    await uploadToCloudinary(bucket, p, data);
+  } else if (process.env.VERCEL) {
+    console.warn("[storage] Cloudinary is not configured; files written to /tmp are ephemeral on Vercel.");
+  }
+
+  // 2. Write to local storage / cache (best-effort when Cloudinary already persisted the file)
+  try {
+    await mkdir(path.dirname(full), { recursive: true });
+    await writeFile(full, data, { flag: upsert ? "w" : "wx" });
+  } catch (err) {
+    if (!env.cloudinary.enabled) throw err;
+    console.warn("[storage] local cache write skipped:", err);
   }
 
   // 3. Track quota
@@ -157,7 +162,7 @@ export async function removeFiles(bucket: Bucket, paths: string[]) {
     paths.filter(Boolean).map(async (p) => {
       const full = resolvePath(bucket, p);
       const size = (await stat(full).catch(() => null))?.size ?? 0;
-      await rm(full, { force: true });
+      await rm(full, { force: true }).catch(() => {});
       if (env.cloudinary.enabled) {
         await deleteFromCloudinary(bucket, p).catch(() => {});
       }
