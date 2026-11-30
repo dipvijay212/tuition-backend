@@ -20,37 +20,6 @@ studentsRouter.get(
   staffOrFamily,
   h(async ({ req, db, inst }) => {
     const id = z.uuid().parse(req.params.id);
-    const ok = await db.one<{ allowed: boolean }>(
-      `select public.can_view_student($1) as allowed`,
-      [id],
-    );
-    if (!ok?.allowed) throw forbidden("You are not authorized to view this student's performance.");
-
-    const s = await db.one<{
-      id: string;
-      full_name: string;
-      admission_no: string;
-      status: string;
-      class_id: string | null;
-      class_name: string | null;
-      photo_path: string | null;
-      institute_name: string;
-      batches: Array<{ id: string; name: string }>;
-    }>(
-      `select s.id, s.full_name, s.admission_no, s.status, s.class_id, s.photo_path,
-              c.name as class_name,
-              (select i.name from public.institutes i where i.id = s.institute_id) as institute_name,
-              coalesce((select json_agg(json_build_object('id', b.id, 'name', b.name))
-                          from public.student_batches sb join public.batches b on b.id = sb.batch_id
-                         where sb.student_id = s.id and sb.status = 'active'), '[]') as batches
-         from public.students s
-         left join public.classes c on c.id = s.class_id
-        where s.id = $1 and s.institute_id = $2`,
-      [id, inst],
-    );
-    if (!s) throw notFound("Student not found.");
-
-    // Published results chronologically
     type ExamRow = {
       id: string;
       examination_id: string;
@@ -82,68 +51,95 @@ studentsRouter.get(
       total_students_in_exam: number;
     };
 
-    const rawResults = await db.q<ExamRow>(
-      `select r.id, r.examination_id, r.total_obtained, r.total_max, r.percentage, r.grade, r.is_pass, r.rank,
-              r.subject_breakdown, r.published_at,
-              e.name as exam_name, e.exam_type, e.start_date, e.end_date, e.batch_id,
-              (select round(avg(pr.percentage)::numeric, 1) from public.published_results pr where pr.examination_id = r.examination_id) as batch_average,
-              (select max(pr.percentage) from public.published_results pr where pr.examination_id = r.examination_id) as batch_highest,
-              (select count(*) from public.published_results pr where pr.examination_id = r.examination_id) as total_students_in_exam
-         from public.published_results r
-         join public.examinations e on e.id = r.examination_id
-        where r.student_id = $1 and r.institute_id = $2
-        order by e.start_date asc, r.published_at asc`,
-      [id, inst],
-    );
-
-    // Attendance summary & monthly history
-    const attSummary = await db.one<{
-      total_sessions: number;
-      attended: number;
-      absent: number;
-      late: number;
-      excused: number;
-      percentage: number | null;
-    }>(
-      `with a as (
-         select status from public.attendance where student_id = $1
-       ), c as (
-         select count(*) filter (where status = 'present')::int as attended,
-                count(*) filter (where status = 'absent')::int as absent,
-                count(*) filter (where status = 'late')::int as late,
-                count(*) filter (where status = 'excused')::int as excused,
-                count(*)::int as total_sessions
-           from a
-       )
-       select total_sessions, attended, absent, late, excused,
-              round(100.0 * (attended + late) / nullif(total_sessions - excused, 0), 1) as percentage
-         from c`,
-      [id],
-    );
-
-    const monthlyAttendance = await db.q<{
-      month: string;
-      attended: number;
-      total: number;
-      pct: number | null;
-    }>(
-      `select to_char(session_date, 'YYYY-MM') as month,
-              count(*) filter (where status in ('present', 'late')) as attended,
-              count(*) filter (where status != 'excused') as total,
-              round(100.0 * count(*) filter (where status in ('present', 'late')) / nullif(count(*) filter (where status != 'excused'), 0), 1) as pct
-         from public.attendance
-        where student_id = $1
-        group by to_char(session_date, 'YYYY-MM')
-        order by month asc`,
-      [id],
-    );
-
-    // Per-session attendance, to attribute attendance to the period leading up to each exam.
-    const sessions = await db.q<{ session_date: string; status: string }>(
-      `select session_date::text as session_date, status::text as status
-         from public.attendance where student_id = $1 order by session_date`,
-      [id],
-    );
+    // One round trip: access check, student, published results (chronological), attendance summary, monthly history, and
+    // per-session attendance (to attribute attendance to the period before each exam). Discarded below if not allowed.
+    const [ok, s, rawResults, attSummary, monthlyAttendance, sessions] = await Promise.all([
+      db.one<{ allowed: boolean }>(
+        `select public.can_view_student($1) as allowed`,
+        [id],
+      ),
+      db.one<{
+        id: string;
+        full_name: string;
+        admission_no: string;
+        status: string;
+        class_id: string | null;
+        class_name: string | null;
+        photo_path: string | null;
+        institute_name: string;
+        batches: Array<{ id: string; name: string }>;
+      }>(
+        `select s.id, s.full_name, s.admission_no, s.status, s.class_id, s.photo_path,
+                c.name as class_name,
+                (select i.name from public.institutes i where i.id = s.institute_id) as institute_name,
+                coalesce((select json_agg(json_build_object('id', b.id, 'name', b.name))
+                            from public.student_batches sb join public.batches b on b.id = sb.batch_id
+                           where sb.student_id = s.id and sb.status = 'active'), '[]') as batches
+           from public.students s
+           left join public.classes c on c.id = s.class_id
+          where s.id = $1 and s.institute_id = $2`,
+        [id, inst],
+      ),
+      db.q<ExamRow>(
+        `select r.id, r.examination_id, r.total_obtained, r.total_max, r.percentage, r.grade, r.is_pass, r.rank,
+                r.subject_breakdown, r.published_at,
+                e.name as exam_name, e.exam_type, e.start_date, e.end_date, e.batch_id,
+                (select round(avg(pr.percentage)::numeric, 1) from public.published_results pr where pr.examination_id = r.examination_id) as batch_average,
+                (select max(pr.percentage) from public.published_results pr where pr.examination_id = r.examination_id) as batch_highest,
+                (select count(*) from public.published_results pr where pr.examination_id = r.examination_id) as total_students_in_exam
+           from public.published_results r
+           join public.examinations e on e.id = r.examination_id
+          where r.student_id = $1 and r.institute_id = $2
+          order by e.start_date asc, r.published_at asc`,
+        [id, inst],
+      ),
+      db.one<{
+        total_sessions: number;
+        attended: number;
+        absent: number;
+        late: number;
+        excused: number;
+        percentage: number | null;
+      }>(
+        `with a as (
+           select status from public.attendance where student_id = $1
+         ), c as (
+           select count(*) filter (where status = 'present')::int as attended,
+                  count(*) filter (where status = 'absent')::int as absent,
+                  count(*) filter (where status = 'late')::int as late,
+                  count(*) filter (where status = 'excused')::int as excused,
+                  count(*)::int as total_sessions
+             from a
+         )
+         select total_sessions, attended, absent, late, excused,
+                round(100.0 * (attended + late) / nullif(total_sessions - excused, 0), 1) as percentage
+           from c`,
+        [id],
+      ),
+      db.q<{
+        month: string;
+        attended: number;
+        total: number;
+        pct: number | null;
+      }>(
+        `select to_char(session_date, 'YYYY-MM') as month,
+                count(*) filter (where status in ('present', 'late')) as attended,
+                count(*) filter (where status != 'excused') as total,
+                round(100.0 * count(*) filter (where status in ('present', 'late')) / nullif(count(*) filter (where status != 'excused'), 0), 1) as pct
+           from public.attendance
+          where student_id = $1
+          group by to_char(session_date, 'YYYY-MM')
+          order by month asc`,
+        [id],
+      ),
+      db.q<{ session_date: string; status: string }>(
+        `select session_date::text as session_date, status::text as status
+           from public.attendance where student_id = $1 order by session_date`,
+        [id],
+      ),
+    ]);
+    if (!ok?.allowed) throw forbidden("You are not authorized to view this student's performance.");
+    if (!s) throw notFound("Student not found.");
     const attendanceBetween = (after: string | null, upTo: string) => {
       let attended = 0;
       let counted = 0;
@@ -377,25 +373,27 @@ studentsRouter.get(
     const { limit, offset } = paging(req);
     const q = qs(req, "q");
     const batch = qs(req, "batch") ?? null;
-    const rows = await db.q<{ total_count: number }>(
-      `select s.id, s.full_name, s.admission_no, s.phone, s.status, s.admission_date,
-              case when c.id is null then null else json_build_object('name', c.name) end as classes,
-              coalesce((select json_agg(json_build_object('is_primary', ps.is_primary, 'guardians', json_build_object('full_name', g.full_name, 'phone', g.phone)))
-                          from public.parent_students ps join public.guardians g on g.id = ps.guardian_id where ps.student_id = s.id), '[]') as parent_students,
-              coalesce((select json_agg(json_build_object('status', sb.status, 'batch_id', sb.batch_id, 'batches', json_build_object('name', b.name)))
-                          from public.student_batches sb join public.batches b on b.id = sb.batch_id
-                         where sb.student_id = s.id and ($5::uuid is null or (sb.batch_id = $5 and sb.status = 'active'))), '[]') as student_batches,
-              count(*) over() as total_count
-         from public.students s left join public.classes c on c.id = s.class_id
-        where s.institute_id = $1
-          and ($2::text is null or s.full_name ilike $2 or s.admission_no ilike $2 or s.phone ilike $2)
-          and ($3::uuid is null or s.class_id = $3) and ($4::text is null or s.status::text = $4)
-          and ($5::uuid is null or exists (select 1 from public.student_batches sb where sb.student_id = s.id and sb.batch_id = $5 and sb.status = 'active'))
-        order by s.created_at desc limit $6 offset $7`,
-      [inst, q ? like(q) : null, qs(req, "class") ?? null, qs(req, "status") ?? null, batch, limit, offset],
-    );
-    const classes = await db.q(`select id, name from public.classes where institute_id = $1 order by sort_order, name`, [inst]);
-    const batches = await db.q(`select id, name from public.batches where institute_id = $1 and status = 'active' order by name`, [inst]);
+    const [rows, classes, batches] = await Promise.all([
+      db.q<{ total_count: number }>(
+        `select s.id, s.full_name, s.admission_no, s.phone, s.status, s.admission_date,
+                case when c.id is null then null else json_build_object('name', c.name) end as classes,
+                coalesce((select json_agg(json_build_object('is_primary', ps.is_primary, 'guardians', json_build_object('full_name', g.full_name, 'phone', g.phone)))
+                            from public.parent_students ps join public.guardians g on g.id = ps.guardian_id where ps.student_id = s.id), '[]') as parent_students,
+                coalesce((select json_agg(json_build_object('status', sb.status, 'batch_id', sb.batch_id, 'batches', json_build_object('name', b.name)))
+                            from public.student_batches sb join public.batches b on b.id = sb.batch_id
+                           where sb.student_id = s.id and ($5::uuid is null or (sb.batch_id = $5 and sb.status = 'active'))), '[]') as student_batches,
+                count(*) over() as total_count
+           from public.students s left join public.classes c on c.id = s.class_id
+          where s.institute_id = $1
+            and ($2::text is null or s.full_name ilike $2 or s.admission_no ilike $2 or s.phone ilike $2)
+            and ($3::uuid is null or s.class_id = $3) and ($4::text is null or s.status::text = $4)
+            and ($5::uuid is null or exists (select 1 from public.student_batches sb where sb.student_id = s.id and sb.batch_id = $5 and sb.status = 'active'))
+          order by s.created_at desc, s.id limit $6 offset $7`,
+        [inst, q ? like(q) : null, qs(req, "class") ?? null, qs(req, "status") ?? null, batch, limit, offset],
+      ),
+      db.q(`select id, name from public.classes where institute_id = $1 order by sort_order, name`, [inst]),
+      db.q(`select id, name from public.batches where institute_id = $1 and status = 'active' order by name`, [inst]),
+    ]);
     return { ...withCount(rows), classes, batches };
   }),
 );
@@ -428,47 +426,49 @@ studentsRouter.get(
   admin,
   h(async ({ req, db, inst }) => {
     const id = z.uuid().parse(req.params.id);
-    const s = await db.one<{ photo_path: string | null; subject_ids: string[] }>(
-      `select to_jsonb(s.*) || jsonb_build_object(
-                'classes', case when c.id is null then null else json_build_object('name', c.name) end,
-                'academic_years', case when y.id is null then null else json_build_object('name', y.name) end) as s
-         from public.students s left join public.classes c on c.id = s.class_id left join public.academic_years y on y.id = s.academic_year_id
-        where s.id = $1 and s.institute_id = $2`,
-      [id, inst],
-    ).then((r) => (r as { s: { photo_path: string | null; subject_ids: string[] } } | null)?.s ?? null);
+    const [s, r] = await Promise.all([
+      db.one<{ photo_path: string | null; subject_ids: string[] }>(
+        `select to_jsonb(s.*) || jsonb_build_object(
+                  'classes', case when c.id is null then null else json_build_object('name', c.name) end,
+                  'academic_years', case when y.id is null then null else json_build_object('name', y.name) end) as s
+           from public.students s left join public.classes c on c.id = s.class_id left join public.academic_years y on y.id = s.academic_year_id
+          where s.id = $1 and s.institute_id = $2`,
+        [id, inst],
+      ).then((r) => (r as { s: { photo_path: string | null; subject_ids: string[] } } | null)?.s ?? null),
+      db.one<Record<string, unknown>>(
+        `select
+          coalesce((select json_agg(json_build_object('id', ps.id, 'relationship', ps.relationship, 'is_primary', ps.is_primary, 'is_emergency_contact', ps.is_emergency_contact,
+                     'guardians', json_build_object('id', g.id, 'full_name', g.full_name, 'phone', g.phone, 'alt_phone', g.alt_phone, 'email', g.email, 'profile_id', g.profile_id)))
+                     from public.parent_students ps join public.guardians g on g.id = ps.guardian_id where ps.student_id = $1), '[]') as parents,
+          coalesce((select json_agg(json_build_object('id', sb.id, 'start_date', sb.start_date, 'end_date', sb.end_date, 'status', sb.status, 'end_reason', sb.end_reason,
+                     'batches', json_build_object('id', b.id, 'name', b.name, 'classes', case when c.id is null then null else json_build_object('name', c.name) end)) order by sb.start_date desc)
+                     from public.student_batches sb join public.batches b on b.id = sb.batch_id left join public.classes c on c.id = b.class_id where sb.student_id = $1), '[]') as enrolments,
+          coalesce((select json_agg(json_build_object('id', o.id, 'description', o.description, 'due_date', o.due_date, 'net_amount', o.net_amount, 'amount_paid', o.amount_paid,
+                     'balance', o.balance, 'effective_status', o.effective_status, 'discount_amount', o.discount_amount, 'gross_amount', o.gross_amount, 'late_fee_amount', o.late_fee_amount) order by o.due_date)
+                     from public.fee_obligation_balances o where o.student_id = $1), '[]') as obligations,
+          coalesce((select json_agg(x order by x.payment_date desc) from (select p.id, p.amount, p.payment_date, p.method, p.reference, p.status,
+                     (select json_build_object('receipt_no', rc.receipt_no) from public.receipts rc where rc.payment_id = p.id limit 1) as receipts
+                     from public.payments p where p.student_id = $1 order by p.payment_date desc limit 20) x), '[]') as payments,
+          coalesce((select json_agg(a) from public.students st cross join lateral public.attendance_summary(st.id) a where st.id = $1 and st.institute_id = $2), '[]') as summary,
+          coalesce((select json_agg(x) from (select a.id, a.session_date, a.status, json_build_object('name', b.name) as batches
+                     from public.attendance a left join public.batches b on b.id = a.batch_id where a.student_id = $1 order by a.session_date desc limit 15) x), '[]') as "recentAtt",
+          coalesce((select json_agg(json_build_object('id', r.id, 'percentage', r.percentage, 'grade', r.grade, 'is_pass', r.is_pass, 'rank', r.rank, 'total_obtained', r.total_obtained,
+                     'total_max', r.total_max, 'subject_breakdown', r.subject_breakdown, 'examinations', json_build_object('name', e.name, 'start_date', e.start_date)) order by r.published_at desc)
+                     from public.published_results r join public.examinations e on e.id = r.examination_id where r.student_id = $1), '[]') as results,
+          coalesce((select json_agg(json_build_object('id', d.id, 'title', d.title, 'file_path', d.file_path, 'created_at', d.created_at, 'size_bytes', d.size_bytes) order by d.created_at desc)
+                     from public.student_documents d where d.student_id = $1), '[]') as docs,
+          coalesce((select json_agg(json_build_object('id', hh.id, 'from_status', hh.from_status, 'to_status', hh.to_status, 'reason', hh.reason, 'changed_at', hh.changed_at) order by hh.changed_at desc)
+                     from public.student_status_history hh where hh.student_id = $1), '[]') as history,
+          coalesce((select json_agg(json_build_object('id', sj.id, 'name', sj.name)) from public.subjects sj where sj.id = any(coalesce((select st.subject_ids from public.students st where st.id = $1 and st.institute_id = $2), '{}'::uuid[]))), '[]') as subjects,
+          coalesce((select json_agg(json_build_object('id', b.id, 'name', b.name, 'capacity', b.capacity,
+                     'student_batches', coalesce((select json_agg(json_build_object('status', sb.status)) from public.student_batches sb where sb.batch_id = b.id), '[]')) order by b.name)
+                     from public.batches b where b.institute_id = $2 and b.status = 'active'), '[]') as "allBatches",
+          coalesce((select json_agg(x) from (select al.id, al.action, al.created_at, al.reason from public.audit_logs al
+                     where al.entity_id = $1::text and al.institute_id = $2 order by al.created_at desc limit 20) x), '[]') as audit`,
+        [id, inst],
+      ),
+    ]);
     if (!s) return { student: null };
-    const r = await db.one<Record<string, unknown>>(
-      `select
-        coalesce((select json_agg(json_build_object('id', ps.id, 'relationship', ps.relationship, 'is_primary', ps.is_primary, 'is_emergency_contact', ps.is_emergency_contact,
-                   'guardians', json_build_object('id', g.id, 'full_name', g.full_name, 'phone', g.phone, 'alt_phone', g.alt_phone, 'email', g.email, 'profile_id', g.profile_id)))
-                   from public.parent_students ps join public.guardians g on g.id = ps.guardian_id where ps.student_id = $1), '[]') as parents,
-        coalesce((select json_agg(json_build_object('id', sb.id, 'start_date', sb.start_date, 'end_date', sb.end_date, 'status', sb.status, 'end_reason', sb.end_reason,
-                   'batches', json_build_object('id', b.id, 'name', b.name, 'classes', case when c.id is null then null else json_build_object('name', c.name) end)) order by sb.start_date desc)
-                   from public.student_batches sb join public.batches b on b.id = sb.batch_id left join public.classes c on c.id = b.class_id where sb.student_id = $1), '[]') as enrolments,
-        coalesce((select json_agg(json_build_object('id', o.id, 'description', o.description, 'due_date', o.due_date, 'net_amount', o.net_amount, 'amount_paid', o.amount_paid,
-                   'balance', o.balance, 'effective_status', o.effective_status, 'discount_amount', o.discount_amount, 'gross_amount', o.gross_amount, 'late_fee_amount', o.late_fee_amount) order by o.due_date)
-                   from public.fee_obligation_balances o where o.student_id = $1), '[]') as obligations,
-        coalesce((select json_agg(x order by x.payment_date desc) from (select p.id, p.amount, p.payment_date, p.method, p.reference, p.status,
-                   (select json_build_object('receipt_no', rc.receipt_no) from public.receipts rc where rc.payment_id = p.id limit 1) as receipts
-                   from public.payments p where p.student_id = $1 order by p.payment_date desc limit 20) x), '[]') as payments,
-        coalesce((select json_agg(a) from public.attendance_summary($1) a), '[]') as summary,
-        coalesce((select json_agg(x) from (select a.id, a.session_date, a.status, json_build_object('name', b.name) as batches
-                   from public.attendance a left join public.batches b on b.id = a.batch_id where a.student_id = $1 order by a.session_date desc limit 15) x), '[]') as "recentAtt",
-        coalesce((select json_agg(json_build_object('id', r.id, 'percentage', r.percentage, 'grade', r.grade, 'is_pass', r.is_pass, 'rank', r.rank, 'total_obtained', r.total_obtained,
-                   'total_max', r.total_max, 'subject_breakdown', r.subject_breakdown, 'examinations', json_build_object('name', e.name, 'start_date', e.start_date)) order by r.published_at desc)
-                   from public.published_results r join public.examinations e on e.id = r.examination_id where r.student_id = $1), '[]') as results,
-        coalesce((select json_agg(json_build_object('id', d.id, 'title', d.title, 'file_path', d.file_path, 'created_at', d.created_at, 'size_bytes', d.size_bytes) order by d.created_at desc)
-                   from public.student_documents d where d.student_id = $1), '[]') as docs,
-        coalesce((select json_agg(json_build_object('id', hh.id, 'from_status', hh.from_status, 'to_status', hh.to_status, 'reason', hh.reason, 'changed_at', hh.changed_at) order by hh.changed_at desc)
-                   from public.student_status_history hh where hh.student_id = $1), '[]') as history,
-        coalesce((select json_agg(json_build_object('id', sj.id, 'name', sj.name)) from public.subjects sj where sj.id = any($3::uuid[])), '[]') as subjects,
-        coalesce((select json_agg(json_build_object('id', b.id, 'name', b.name, 'capacity', b.capacity,
-                   'student_batches', coalesce((select json_agg(json_build_object('status', sb.status)) from public.student_batches sb where sb.batch_id = b.id), '[]')) order by b.name)
-                   from public.batches b where b.institute_id = $2 and b.status = 'active'), '[]') as "allBatches",
-        coalesce((select json_agg(x) from (select al.id, al.action, al.created_at, al.reason from public.audit_logs al
-                   where al.entity_id = $1::text and al.institute_id = $2 order by al.created_at desc limit 20) x), '[]') as audit`,
-      [id, inst, s.subject_ids ?? []],
-    );
     const docs = (r?.docs as { file_path: string }[]) ?? [];
     const urls: Record<string, string> = {};
     for (const p of [...(s.photo_path ? [s.photo_path] : []), ...docs.map((d) => d.file_path)]) urls[p] = signedUrl(p);

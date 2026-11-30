@@ -32,15 +32,17 @@ examsRouter.get(
   admin,
   h(async ({ req, db, inst }) => {
     const { limit, offset } = paging(req);
-    const rows = await db.q<{ total_count: number }>(
-      `select e.id, e.name, e.exam_type, e.start_date, e.end_date, e.status, ${NAMED("c")} as classes, ${NAMED("b")} as batches, count(*) over() as total_count
-         from public.examinations e left join public.classes c on c.id = e.class_id left join public.batches b on b.id = e.batch_id
-        where e.institute_id = $1 and ($2::text is null or e.status::text = $2)
-        order by e.start_date desc limit $3 offset $4`,
-      [inst, qs(req, "status") ?? null, limit, offset],
-    );
-    const classes = await db.q(`select id, name from public.classes where institute_id = $1 order by name`, [inst]);
-    const batches = await db.q(`select id, name from public.batches where institute_id = $1 and status = 'active' order by name`, [inst]);
+    const [rows, classes, batches] = await Promise.all([
+      db.q<{ total_count: number }>(
+        `select e.id, e.name, e.exam_type, e.start_date, e.end_date, e.status, ${NAMED("c")} as classes, ${NAMED("b")} as batches, count(*) over() as total_count
+           from public.examinations e left join public.classes c on c.id = e.class_id left join public.batches b on b.id = e.batch_id
+          where e.institute_id = $1 and ($2::text is null or e.status::text = $2)
+          order by e.start_date desc, e.id limit $3 offset $4`,
+        [inst, qs(req, "status") ?? null, limit, offset],
+      ),
+      db.q(`select id, name from public.classes where institute_id = $1 order by name`, [inst]),
+      db.q(`select id, name from public.batches where institute_id = $1 and status = 'active' order by name`, [inst]),
+    ]);
     return { ...withCount(rows), classes, batches };
   }),
 );
@@ -62,18 +64,20 @@ examsRouter.get(
   staff,
   h(async ({ req, db, inst, ctx }) => {
     const { limit, offset } = paging(req, isAdmin(ctx) ? 20 : 500);
-    const rows = await db.q<{ total_count: number }>(
-      `select r.id, r.total_obtained, r.total_max, r.percentage, r.grade, r.is_pass, r.rank,
-              json_build_object('id', e.id, 'name', e.name) as examinations,
-              json_build_object('id', s.id, 'full_name', s.full_name, 'admission_no', s.admission_no) as students,
-              count(*) over() as total_count
-         from public.published_results r join public.examinations e on e.id = r.examination_id join public.students s on s.id = r.student_id
-        where r.institute_id = $1 and ($2::uuid is null or r.examination_id = $2)
-          and ($3::boolean or public.teacher_can_access_student(r.student_id))
-        order by r.rank asc nulls last, r.percentage desc limit $4 offset $5`,
-      [inst, qs(req, "exam") ?? null, isAdmin(ctx), limit, offset],
-    );
-    const exams = isAdmin(ctx) ? await db.q(`select id, name from public.examinations where institute_id = $1 order by name`, [inst]) : [];
+    const [rows, exams] = await Promise.all([
+      db.q<{ total_count: number }>(
+        `select r.id, r.total_obtained, r.total_max, r.percentage, r.grade, r.is_pass, r.rank,
+                json_build_object('id', e.id, 'name', e.name) as examinations,
+                json_build_object('id', s.id, 'full_name', s.full_name, 'admission_no', s.admission_no) as students,
+                count(*) over() as total_count
+           from public.published_results r join public.examinations e on e.id = r.examination_id join public.students s on s.id = r.student_id
+          where r.institute_id = $1 and ($2::uuid is null or r.examination_id = $2)
+            and ($3::boolean or r.student_id in (select sb.student_id from public.student_batches sb where sb.status = 'active' and sb.batch_id in (select public.my_batch_ids())))
+          order by r.rank asc nulls last, r.percentage desc, r.id limit $4 offset $5`,
+        [inst, qs(req, "exam") ?? null, isAdmin(ctx), limit, offset],
+      ),
+      isAdmin(ctx) ? db.q(`select id, name from public.examinations where institute_id = $1 order by name`, [inst]) : [],
+    ]);
     return { ...withCount(rows), exams };
   }),
 );
@@ -83,34 +87,37 @@ examsRouter.get(
   staff,
   h(async ({ req, db, ctx, inst }) => {
     const id = z.uuid().parse(req.params.id);
-    const ok = await db.one(`select 1 from public.examinations where id = $1 and institute_id = $2 and ($3::boolean or batch_id in (select public.my_batch_ids()))`, [id, inst, isAdmin(ctx)]);
+    const [ok, exam, examSubjects, allSubjects, marks, students] = await Promise.all([
+      db.one(`select 1 from public.examinations where id = $1 and institute_id = $2 and ($3::boolean or batch_id in (select public.my_batch_ids()))`, [id, inst, isAdmin(ctx)]),
+      db.one(
+        `select e.id, e.name, e.exam_type, e.start_date, e.end_date, e.status, e.result_publish_date, e.class_id, e.batch_id, ${NAMED("c")} as classes, ${NAMED("b")} as batches
+           from public.examinations e left join public.classes c on c.id = e.class_id left join public.batches b on b.id = e.batch_id where e.id = $1`,
+        [id],
+      ),
+      db.q(
+        `select es.id, es.subject_id, es.exam_date, es.max_marks, es.passing_marks, json_build_object('id', s.id, 'name', s.name) as subjects
+           from public.examination_subjects es join public.subjects s on s.id = es.subject_id where es.examination_id = $1`,
+        [id],
+      ),
+      db.q(`select id, name from public.subjects where institute_id = $1 order by name`, [inst]),
+      db.q(
+        `select m.examination_subject_id, m.student_id, m.obtained_marks, m.is_absent, m.remarks
+           from public.marks m join public.examination_subjects es on es.id = m.examination_subject_id where es.examination_id = $1`,
+        [id],
+      ),
+      db.q(
+        // Eligible students: active enrolments in the exam's batch, else active students of its class.
+        `select s.id, s.full_name, s.admission_no
+           from public.students s join public.examinations e on e.id = $1
+          where s.institute_id = $2 and s.status = 'active'
+            and case when e.batch_id is not null
+                     then exists (select 1 from public.student_batches sb where sb.batch_id = e.batch_id and sb.student_id = s.id and sb.status = 'active')
+                     else s.class_id = e.class_id end
+          order by s.full_name`,
+        [id, inst],
+      ),
+    ]);
     if (!ok) return { exam: null };
-    const exam = await db.one<{ batch_id: string | null; class_id: string | null }>(
-      `select e.id, e.name, e.exam_type, e.start_date, e.end_date, e.status, e.result_publish_date, e.class_id, e.batch_id, ${NAMED("c")} as classes, ${NAMED("b")} as batches
-         from public.examinations e left join public.classes c on c.id = e.class_id left join public.batches b on b.id = e.batch_id where e.id = $1`,
-      [id],
-    );
-    const examSubjects = await db.q(
-      `select es.id, es.subject_id, es.exam_date, es.max_marks, es.passing_marks, json_build_object('id', s.id, 'name', s.name) as subjects
-         from public.examination_subjects es join public.subjects s on s.id = es.subject_id where es.examination_id = $1`,
-      [id],
-    );
-    const allSubjects = await db.q(`select id, name from public.subjects where institute_id = $1 order by name`, [inst]);
-    const marks = await db.q(
-      `select m.examination_subject_id, m.student_id, m.obtained_marks, m.is_absent, m.remarks
-         from public.marks m join public.examination_subjects es on es.id = m.examination_subject_id where es.examination_id = $1`,
-      [id],
-    );
-    // Eligible students: active enrolments in the exam's batch, else active students of its class.
-    const students = exam!.batch_id
-      ? await db.q(
-          `select distinct s.id, s.full_name, s.admission_no from public.student_batches sb join public.students s on s.id = sb.student_id
-            where sb.batch_id = $1 and sb.status = 'active' and s.status = 'active' order by s.full_name`,
-          [exam!.batch_id],
-        )
-      : exam!.class_id
-        ? await db.q(`select id, full_name, admission_no from public.students where institute_id = $1 and status = 'active' and class_id = $2 order by full_name`, [inst, exam!.class_id])
-        : [];
     return { exam, examSubjects, allSubjects, marks, students };
   }),
 );

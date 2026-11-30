@@ -15,18 +15,20 @@ academicsRouter.get(
   "/classes",
   h(async ({ req, db, inst }) => {
     const q = qs(req, "q");
-    const rows = await db.q(
-      `select c.id, c.name, c.description, c.academic_year_id, c.sort_order, c.status,
-              case when y.id is null then null else json_build_object('name', y.name) end as academic_years,
-              json_build_array(json_build_object('count', (select count(*) from public.batches b where b.class_id = c.id))) as batches,
-              json_build_array(json_build_object('count', (select count(*) from public.subjects s where s.class_id = c.id))) as subjects,
-              json_build_array(json_build_object('count', (select count(*) from public.students s where s.class_id = c.id))) as students
-         from public.classes c left join public.academic_years y on y.id = c.academic_year_id
-        where c.institute_id = $1 and ($2::text is null or c.name ilike $2) and ($3::text is null or c.status::text = $3)
-        order by c.sort_order, c.name`,
-      [inst, q ? like(q) : null, qs(req, "status") ?? null],
-    );
-    const years = await db.q(`select id, name from public.academic_years where institute_id = $1 order by start_date desc`, [inst]);
+    const [rows, years] = await Promise.all([
+      db.q(
+        `select c.id, c.name, c.description, c.academic_year_id, c.sort_order, c.status,
+                case when y.id is null then null else json_build_object('name', y.name) end as academic_years,
+                json_build_array(json_build_object('count', (select count(*) from public.batches b where b.class_id = c.id))) as batches,
+                json_build_array(json_build_object('count', (select count(*) from public.subjects s where s.class_id = c.id))) as subjects,
+                json_build_array(json_build_object('count', (select count(*) from public.students s where s.class_id = c.id))) as students
+           from public.classes c left join public.academic_years y on y.id = c.academic_year_id
+          where c.institute_id = $1 and ($2::text is null or c.name ilike $2) and ($3::text is null or c.status::text = $3)
+          order by c.sort_order, c.name`,
+        [inst, q ? like(q) : null, qs(req, "status") ?? null],
+      ),
+      db.q(`select id, name from public.academic_years where institute_id = $1 order by start_date desc`, [inst]),
+    ]);
     return { rows, years };
   }),
 );
@@ -56,16 +58,18 @@ academicsRouter.get(
   "/subjects",
   h(async ({ req, db, inst }) => {
     const q = qs(req, "q");
-    const rows = await db.q(
-      `select s.id, s.name, s.code, s.class_id, s.description, s.status,
-              case when c.id is null then null else json_build_object('name', c.name) end as classes
-         from public.subjects s left join public.classes c on c.id = s.class_id
-        where s.institute_id = $1 and ($2::text is null or s.name ilike $2 or s.code ilike $2)
-          and ($3::uuid is null or s.class_id = $3) and ($4::text is null or s.status::text = $4)
-        order by s.name`,
-      [inst, q ? like(q) : null, qs(req, "class") ?? null, qs(req, "status") ?? null],
-    );
-    const classes = await db.q(`select id, name from public.classes where institute_id = $1 order by sort_order, name`, [inst]);
+    const [rows, classes] = await Promise.all([
+      db.q(
+        `select s.id, s.name, s.code, s.class_id, s.description, s.status,
+                case when c.id is null then null else json_build_object('name', c.name) end as classes
+           from public.subjects s left join public.classes c on c.id = s.class_id
+          where s.institute_id = $1 and ($2::text is null or s.name ilike $2 or s.code ilike $2)
+            and ($3::uuid is null or s.class_id = $3) and ($4::text is null or s.status::text = $4)
+          order by s.name`,
+        [inst, q ? like(q) : null, qs(req, "class") ?? null, qs(req, "status") ?? null],
+      ),
+      db.q(`select id, name from public.classes where institute_id = $1 order by sort_order, name`, [inst]),
+    ]);
     return { rows, classes };
   }),
 );

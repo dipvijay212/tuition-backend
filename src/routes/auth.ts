@@ -228,13 +228,12 @@ authRouter.post("/login", async (req, res) => {
   if (m.status !== "active") throw badRequest(STATUS_MESSAGES[m.status] ?? STATUS_MESSAGES.pending_activation);
   if (!m.roles?.length) throw badRequest(STATUS_MESSAGES.no_role);
 
-  const session = await createSession(user.id, body.remember, meta(body), { instituteId: inst.id });
-  await sys.q(
-    `update public.profiles set last_login_at = now(), institute_id = $2 where id = $1`,
-    [user.id, inst.id],
-  );
-  await sys.q(`update public.memberships set last_login_at = now() where user_id = $1 and institute_id = $2`, [user.id, inst.id]);
-  await sys.q(`insert into public.audit_logs (institute_id, user_id, action, entity, entity_id) values ($1, $2::uuid, 'login', 'auth', $2::text)`, [inst.id, user.id]);
+  const [session] = await Promise.all([
+    createSession(user.id, body.remember, meta(body), { instituteId: inst.id }),
+    sys.q(`update public.profiles set last_login_at = now(), institute_id = $2 where id = $1`, [user.id, inst.id]),
+    sys.q(`update public.memberships set last_login_at = now() where user_id = $1 and institute_id = $2`, [user.id, inst.id]),
+    sys.q(`insert into public.audit_logs (institute_id, user_id, action, entity, entity_id) values ($1, $2::uuid, 'login', 'auth', $2::text)`, [inst.id, user.id]),
+  ]);
   const roles = ROLE_PRIORITY.filter((r) => m!.roles!.includes(r));
   res.json({ ...session, roles, home: homeFor(roles), institute: { name: inst.name, code: inst.code } });
 });

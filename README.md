@@ -52,8 +52,10 @@ students use `Demo@1234` (the seed prints the list).
 - **Platform admin** (super admin): `platform_admins` table, `POST /auth/platform-login`, API under `/platform`
   (overview, institutes, subscription, renew, suspend, plans). UI at `/platform` in the Next app.
 - **Speed**: each request resolves session, profile, membership, roles, institute and subscription in **one query**,
-  cached in-process for 10 s (cleared on logout, role/status/plan changes). `asUser` sends begin + role + settings in one
-  round trip. RLS policies evaluate the caller's institute once per statement.
+  cached in-process for 10 s (cleared on logout, role/status/plan changes). The pool runs in **pipeline mode**: `begin` + role +
+  settings travel with the handler's first queries, so a GET costs about one database round trip. Start independent reads
+  together with `Promise.all`; GET handlers must not write (their closing commit is not awaited). Idle connections are kept
+  5 minutes (`DB_IDLE_TIMEOUT_MS`). Indexes for the common lists are in `0017_performance.sql`. RLS policies evaluate the caller's institute once per statement.
 
 ## Data integrity (migration `0015_integrity.sql`)
 - Every reference between institute tables (batch → class, student → class, timetable → teacher, …) is checked by a

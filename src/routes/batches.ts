@@ -21,19 +21,21 @@ batchesRouter.get(
   h(async ({ req, db, inst }) => {
     const { limit, offset } = paging(req);
     const q = qs(req, "q");
-    const rows = await db.q<{ total_count: number }>(
-      `select b.id, b.name, b.capacity, b.room, b.status, b.class_days, b.start_time, b.end_time,
-              ${CLASS_JSON} as classes,
-              coalesce((select json_agg(json_build_object('is_active', tb.is_active, 'teachers', json_build_object('full_name', t.full_name)))
-                          from public.teacher_batches tb join public.teachers t on t.id = tb.teacher_id where tb.batch_id = b.id), '[]') as teacher_batches,
-              coalesce((select json_agg(json_build_object('status', sb.status)) from public.student_batches sb where sb.batch_id = b.id), '[]') as student_batches,
-              count(*) over() as total_count
-         from public.batches b left join public.classes c on c.id = b.class_id
-        where b.institute_id = $1 and ($2::text is null or b.name ilike $2) and ($3::uuid is null or b.class_id = $3) and ($4::text is null or b.status::text = $4)
-        order by b.name limit $5 offset $6`,
-      [inst, q ? like(q) : null, qs(req, "class") ?? null, qs(req, "status") ?? null, limit, offset],
-    );
-    const classes = await db.q(`select id, name from public.classes where institute_id = $1 order by sort_order, name`, [inst]);
+    const [rows, classes] = await Promise.all([
+      db.q<{ total_count: number }>(
+        `select b.id, b.name, b.capacity, b.room, b.status, b.class_days, b.start_time, b.end_time,
+                ${CLASS_JSON} as classes,
+                coalesce((select json_agg(json_build_object('is_active', tb.is_active, 'teachers', json_build_object('full_name', t.full_name)))
+                            from public.teacher_batches tb join public.teachers t on t.id = tb.teacher_id where tb.batch_id = b.id), '[]') as teacher_batches,
+                coalesce((select json_agg(json_build_object('status', sb.status)) from public.student_batches sb where sb.batch_id = b.id), '[]') as student_batches,
+                count(*) over() as total_count
+           from public.batches b left join public.classes c on c.id = b.class_id
+          where b.institute_id = $1 and ($2::text is null or b.name ilike $2) and ($3::uuid is null or b.class_id = $3) and ($4::text is null or b.status::text = $4)
+          order by b.name, b.id limit $5 offset $6`,
+        [inst, q ? like(q) : null, qs(req, "class") ?? null, qs(req, "status") ?? null, limit, offset],
+      ),
+      db.q(`select id, name from public.classes where institute_id = $1 order by sort_order, name`, [inst]),
+    ]);
     return { ...withCount(rows), classes };
   }),
 );
@@ -60,27 +62,29 @@ batchesRouter.get(
   admin,
   h(async ({ req, db, inst }) => {
     const id = z.uuid().parse(req.params.id);
-    const b = await db.one(
-      `select to_jsonb(b.*) || jsonb_build_object(
-                'classes', ${CLASS_JSON},
-                'academic_years', case when y.id is null then null else json_build_object('name', y.name) end,
-                'teacher_batches', coalesce((select json_agg(json_build_object('id', tb.id, 'teacher_id', tb.teacher_id, 'is_active', tb.is_active, 'teachers', json_build_object('id', t.id, 'full_name', t.full_name)))
-                                               from public.teacher_batches tb join public.teachers t on t.id = tb.teacher_id where tb.batch_id = b.id), '[]'),
-                'batch_subjects', coalesce((select json_agg(json_build_object('id', bs.id, 'subject_id', bs.subject_id, 'subjects', json_build_object('name', s.name)))
-                                              from public.batch_subjects bs join public.subjects s on s.id = bs.subject_id where bs.batch_id = b.id), '[]')) as batch
-         from public.batches b left join public.classes c on c.id = b.class_id left join public.academic_years y on y.id = b.academic_year_id
-        where b.id = $1 and b.institute_id = $2`,
-      [id, inst],
-    );
+    const [b, enrolments] = await Promise.all([
+      db.one(
+        `select to_jsonb(b.*) || jsonb_build_object(
+                  'classes', ${CLASS_JSON},
+                  'academic_years', case when y.id is null then null else json_build_object('name', y.name) end,
+                  'teacher_batches', coalesce((select json_agg(json_build_object('id', tb.id, 'teacher_id', tb.teacher_id, 'is_active', tb.is_active, 'teachers', json_build_object('id', t.id, 'full_name', t.full_name)))
+                                                 from public.teacher_batches tb join public.teachers t on t.id = tb.teacher_id where tb.batch_id = b.id), '[]'),
+                  'batch_subjects', coalesce((select json_agg(json_build_object('id', bs.id, 'subject_id', bs.subject_id, 'subjects', json_build_object('name', s.name)))
+                                                from public.batch_subjects bs join public.subjects s on s.id = bs.subject_id where bs.batch_id = b.id), '[]')) as batch
+           from public.batches b left join public.classes c on c.id = b.class_id left join public.academic_years y on y.id = b.academic_year_id
+          where b.id = $1 and b.institute_id = $2`,
+        [id, inst],
+      ),
+      db.q(
+        `select sb.id, sb.start_date, sb.end_date, sb.status, sb.end_reason, sb.capacity_override_reason,
+                json_build_object('id', s.id, 'full_name', s.full_name, 'admission_no', s.admission_no, 'status', s.status) as students
+           from public.student_batches sb join public.students s on s.id = sb.student_id
+          where sb.batch_id = $1 and sb.institute_id = $2
+          order by sb.status, sb.start_date desc`,
+        [id, inst],
+      ),
+    ]);
     if (!b) return { batch: null, enrolments: [] };
-    const enrolments = await db.q(
-      `select sb.id, sb.start_date, sb.end_date, sb.status, sb.end_reason, sb.capacity_override_reason,
-              json_build_object('id', s.id, 'full_name', s.full_name, 'admission_no', s.admission_no, 'status', s.status) as students
-         from public.student_batches sb join public.students s on s.id = sb.student_id
-        where sb.batch_id = $1 and sb.institute_id = $2
-        order by sb.status, sb.start_date desc`,
-      [id, inst],
-    );
     return { batch: (b as { batch: unknown }).batch, enrolments };
   }),
 );
@@ -249,18 +253,20 @@ batchesRouter.get(
   teacher,
   h(async ({ req, db }) => {
     const id = z.uuid().parse(req.params.id);
-    const ok = await db.one(`select 1 where $1::uuid in (select public.my_batch_ids())`, [id]);
+    const [ok, batch, rows] = await Promise.all([
+      db.one(`select 1 where $1::uuid in (select public.my_batch_ids())`, [id]),
+      db.one(
+        `select b.name, b.class_days, b.start_time, b.end_time, b.room, ${CLASS_JSON} as classes from public.batches b left join public.classes c on c.id = b.class_id where b.id = $1`,
+        [id],
+      ),
+      db.q(
+        `select sb.id, sb.start_date, json_build_object('id', s.id, 'full_name', s.full_name, 'admission_no', s.admission_no, 'phone', s.phone) as students
+           from public.student_batches sb join public.students s on s.id = sb.student_id
+          where sb.batch_id = $1 and sb.status = 'active' order by sb.start_date`,
+        [id],
+      ),
+    ]);
     if (!ok) return { batch: null, rows: [] };
-    const batch = await db.one(
-      `select b.name, b.class_days, b.start_time, b.end_time, b.room, ${CLASS_JSON} as classes from public.batches b left join public.classes c on c.id = b.class_id where b.id = $1`,
-      [id],
-    );
-    const rows = await db.q(
-      `select sb.id, sb.start_date, json_build_object('id', s.id, 'full_name', s.full_name, 'admission_no', s.admission_no, 'phone', s.phone) as students
-         from public.student_batches sb join public.students s on s.id = sb.student_id
-        where sb.batch_id = $1 and sb.status = 'active' order by sb.start_date`,
-      [id],
-    );
     return { batch, rows };
   }),
 );
