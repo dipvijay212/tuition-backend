@@ -2,11 +2,11 @@ import { Router } from "express";
 import { z } from "zod";
 import { asSystem, asUser } from "../db/pool.js";
 import { ctxOf, requireRole } from "../middleware.js";
-import { h, like, paging, qs, withCount } from "../lib/route.js";
-import { badRequest, forbidden, notFound } from "../lib/errors.js";
+import { h, like, paging, qs, withCount, type Ctx } from "../lib/route.js";
+import { badRequest, forbidden, friendlyPgError, HttpError, notFound } from "../lib/errors.js";
 import { fileField, jsonField, upload } from "../lib/upload.js";
 import { putFile, safeFileName, signedUrl, validateUpload } from "../lib/storage.js";
-import { provisionAccount, sendInvitation } from "../auth/provision.js";
+import { parentLoginPolicy, provisionAccount, provisionParentWithCommonPassword, resetToCommonPassword, sendInvitation } from "../auth/provision.js";
 import { renderAdmissionWelcomeEmail, sendEmail } from "../email/index.js";
 
 export const studentsRouter = Router();
@@ -414,7 +414,7 @@ studentsRouter.get(
                    'installments', installments, 'default_due_day', default_due_day, 'discount_eligible', discount_eligible) order by name)
                    from public.fee_structures where institute_id = $1 and status = 'active'), '[]') as structures,
         coalesce((select json_agg(json_build_object('id', id, 'name', name, 'discount_type', discount_type, 'value', value) order by name) from public.discounts where institute_id = $1 and status = 'active'), '[]') as discounts,
-        (select json_build_object('default_due_day', default_due_day, 'current_academic_year_id', current_academic_year_id) from public.institute_settings where institute_id = $1) as settings,
+        (select json_build_object('default_due_day', default_due_day, 'current_academic_year_id', current_academic_year_id, 'parent_login_mode', parent_login_mode) from public.institute_settings where institute_id = $1) as settings,
         (now() at time zone $2)::date::text as today`,
       [inst, ctx.timezone],
     ),
@@ -464,7 +464,8 @@ studentsRouter.get(
                      'student_batches', coalesce((select json_agg(json_build_object('status', sb.status)) from public.student_batches sb where sb.batch_id = b.id), '[]')) order by b.name)
                      from public.batches b where b.institute_id = $2 and b.status = 'active'), '[]') as "allBatches",
           coalesce((select json_agg(x) from (select al.id, al.action, al.created_at, al.reason from public.audit_logs al
-                     where al.entity_id = $1::text and al.institute_id = $2 order by al.created_at desc limit 20) x), '[]') as audit`,
+                     where al.entity_id = $1::text and al.institute_id = $2 order by al.created_at desc limit 20) x), '[]') as audit,
+          (select parent_login_mode from public.institute_settings where institute_id = $2) as "parentLoginMode"`,
         [id, inst],
       ),
     ]);
@@ -493,31 +494,54 @@ studentsRouter.get(
 );
 
 // ---------- Admission ----------
-studentsRouter.post("/admit", admin, async (req, res) => {
-  const ctx = ctxOf(req);
-  const v = z
-    .object({
-      student: z.record(z.string(), z.unknown()),
-      guardians: z.array(z.object({ full_name: z.string(), phone: z.string(), email: z.string().nullish(), is_primary: z.boolean().optional() }).passthrough()).min(1),
-      batch_ids: z.array(z.uuid()).default([]),
-      capacity_override_reason: z.string().nullish(),
-      fees: z.array(z.record(z.string(), z.unknown())).default([]),
-      create_parent_login: z.boolean().default(false),
-      create_student_login: z.boolean().default(false),
-    })
-    .parse(req.body);
-  const { create_parent_login, create_student_login, ...payload } = v;
-  const result = await asUser(ctx, async (db) => {
-    const r = await db.one<{ r: { student_id: string; admission_no: string; obligations_created: number } }>(`select public.admit_student($1) as r`, [JSON.stringify(payload)]);
+const admitBody = z
+  .object({
+    student: z.record(z.string(), z.unknown()),
+    guardians: z.array(z.object({ full_name: z.string(), phone: z.string(), email: z.string().nullish(), is_primary: z.boolean().optional() }).passthrough()).min(1),
+    batch_ids: z.array(z.uuid()).default([]),
+    capacity_override_reason: z.string().nullish(),
+    fees: z.array(z.record(z.string(), z.unknown())).default([]),
+    create_parent_login: z.boolean().default(false),
+    create_student_login: z.boolean().default(false),
+  });
+type AdmitBody = z.infer<typeof admitBody>;
+type AdmitResult = { student_id: string; admission_no: string; obligations_created: number };
+
+/** Run admit_student in its own transaction (all-or-nothing for this one student). */
+async function admitOne(ctx: Ctx, v: AdmitBody): Promise<AdmitResult> {
+  const { create_parent_login: _p, create_student_login: _s, ...payload } = v;
+  void _p; void _s;
+  return asUser(ctx, async (db) => {
+    const r = await db.one<{ r: AdmitResult }>(`select public.admit_student($1) as r`, [JSON.stringify(payload)]);
     return r!.r;
   });
+}
 
-  // Account invitations (after the admission committed; failures don't undo the admission).
+type ParentPolicy = Awaited<ReturnType<typeof parentLoginPolicy>>;
+const primaryOf = (v: AdmitBody) => v.guardians.find((g) => g.is_primary) ?? v.guardians[0];
+
+/** Checked before admitting, so a student is never admitted with a parent login that can't be created. */
+function parentLoginProblem(policy: ParentPolicy, v: AdmitBody): string | null {
+  if (!v.create_parent_login) return null;
+  if (policy.mode === "invite" && !primaryOf(v).email?.trim()) return "Parent email is required to send the portal invitation.";
+  if (policy.mode === "common_password" && !policy.passwordHash) return "Set the common parent password in Settings → Parent portal first.";
+  return null;
+}
+
+/** Invitations / logins and the welcome email, after the admission committed. Failures don't undo the admission. */
+async function afterAdmission(ctx: Ctx, v: AdmitBody, result: AdmitResult, policy: ParentPolicy): Promise<string[]> {
   const notes: string[] = [];
   if (result.obligations_created) notes.push(`${result.obligations_created} fee installment(s) created`);
-  const primary = v.guardians.find((g) => g.is_primary) ?? v.guardians[0];
+  const primary = primaryOf(v);
   const studentEmail = (v.student.email as string | null) || null;
-  if (create_parent_login) {
+  if (v.create_parent_login && policy.mode === "common_password" && policy.passwordHash) {
+    try {
+      const acc = await provisionParentWithCommonPassword(ctx, { phone: primary.phone, fullName: primary.full_name, email: primary.email, passwordHash: policy.passwordHash });
+      notes.push(acc.created ? `Parent can sign in with mobile ${primary.phone} and the common password` : "Linked to the parent's existing login");
+    } catch (e) {
+      notes.push(`Parent login not created: ${(e as Error).message}`);
+    }
+  } else if (v.create_parent_login) {
     if (!primary.email) notes.push("Parent login not created: primary parent has no email");
     else {
       try {
@@ -529,7 +553,7 @@ studentsRouter.post("/admit", admin, async (req, res) => {
       }
     }
   }
-  if (create_student_login) {
+  if (v.create_student_login) {
     if (!studentEmail) notes.push("Student login not created: student has no email");
     else {
       try {
@@ -571,8 +595,56 @@ studentsRouter.post("/admit", admin, async (req, res) => {
   } catch (e) {
     console.error("[admission] welcome email failed", e);
   }
+  return notes;
+}
+
+studentsRouter.post("/admit", admin, async (req, res) => {
+  const ctx = ctxOf(req);
+  const v = admitBody.parse(req.body);
+  const policy = await parentLoginPolicy(ctx.institute.id);
+  const problem = parentLoginProblem(policy, v);
+  if (problem) throw badRequest(problem);
+  const result = await admitOne(ctx, v);
+  const notes = await afterAdmission(ctx, v, result, policy);
   res.json({ message: `Admitted with number ${result.admission_no}`, id: result.student_id, admission_no: result.admission_no, notes });
 });
+
+/**
+ * Bulk admission: each student is admitted in its own transaction, so one bad row
+ * (duplicate, full batch, plan limit) doesn't block the others. Results come back per row.
+ * Invitations and welcome emails are sent after the response, in the background.
+ */
+studentsRouter.post("/admit-bulk", admin, async (req, res) => {
+  const ctx = ctxOf(req);
+  const { items } = z.object({ items: z.array(admitBody).min(1).max(100) }).parse(req.body);
+  const results: ({ index: number; ok: true; id: string; admission_no: string; full_name: string } | { index: number; ok: false; error: string })[] = [];
+  const admitted: { v: AdmitBody; r: AdmitResult }[] = [];
+  const policy = await parentLoginPolicy(ctx.institute.id);
+  for (const [index, v] of items.entries()) {
+    const problem = parentLoginProblem(policy, v);
+    if (problem) { results.push({ index, ok: false, error: problem }); continue; }
+    try {
+      const r = await admitOne(ctx, v);
+      admitted.push({ v, r });
+      results.push({ index, ok: true, id: r.student_id, admission_no: r.admission_no, full_name: String(v.student.full_name) });
+    } catch (e) {
+      results.push({ index, ok: false, error: dbMessage(e) });
+    }
+  }
+  const okCount = admitted.length;
+  res.json({ message: `${okCount} of ${items.length} student(s) admitted`, results });
+
+  void (async () => {
+    for (const { v, r } of admitted) {
+      try { await afterAdmission(ctx, v, r, policy); } catch (e) { console.error("[bulk admission] follow-up failed", e); }
+    }
+  })();
+});
+
+function dbMessage(e: unknown): string {
+  if (e instanceof HttpError) return e.message;
+  return friendlyPgError(e as Parameters<typeof friendlyPgError>[0])?.message ?? "Could not admit this student.";
+}
 
 // ---------- Updates ----------
 studentsRouter.patch(
@@ -673,6 +745,21 @@ studentsRouter.post("/family-login", admin, async (req, res) => {
     ),
   );
   if (!p) throw notFound(v.kind === "student" ? "Student not found." : "Parent not found.");
+  if (v.kind === "parent") {
+    const policy = await parentLoginPolicy(ctx.institute.id);
+    if (policy.mode === "common_password") {
+      if (!policy.passwordHash) throw badRequest("Set the common parent password in Settings → Parent portal first.");
+      if (!p.phone) throw badRequest("Add the parent's mobile number first.");
+      if (p.profile_id) {
+        await resetToCommonPassword(ctx, p.profile_id, policy.passwordHash);
+        res.json({ message: `Password reset. ${p.full_name} can sign in with mobile ${p.phone} and the common password.` });
+        return;
+      }
+      await provisionParentWithCommonPassword(ctx, { phone: p.phone, fullName: p.full_name, email: p.email, passwordHash: policy.passwordHash });
+      res.json({ message: `Login created. ${p.full_name} can sign in with mobile ${p.phone} and the common password.` });
+      return;
+    }
+  }
   if (!p.email) throw badRequest(v.kind === "student" ? "Add the student's email first." : "Add the parent's email first.");
   if (!p.profile_id) {
     const acc = await provisionAccount(ctx, { email: p.email, phone: p.phone, fullName: p.full_name, role: v.kind, mode: "invite" });

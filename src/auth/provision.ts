@@ -158,3 +158,73 @@ export async function provisionAccount(ctx: SessionContext, input: ProvisionInpu
   if (result.invited) await sendInvitation(ctx, result.userId, email, input.fullName, input.role);
   return result;
 }
+
+/** The institute's parent-login mode and (server-only) common password hash. */
+export async function parentLoginPolicy(instituteId: string): Promise<{ mode: "invite" | "common_password"; passwordHash: string | null }> {
+  const r = await sys.one<{ mode: "invite" | "common_password"; hash: string | null }>(
+    `select s.parent_login_mode as mode, x.parent_common_password_hash as hash
+       from public.institute_settings s left join public.institute_secrets x on x.institute_id = s.institute_id
+      where s.institute_id = $1`,
+    [instituteId],
+  );
+  return { mode: r?.mode ?? "invite", passwordHash: r?.hash ?? null };
+}
+
+/**
+ * Parent login with the institute's common password: no email needed, the parent signs in with their mobile number.
+ * Reuses the parent's existing login (a sibling's admission, or the same email elsewhere); an existing password is never changed.
+ * Links every guardian record of this institute with that phone. Caller MUST have verified the admin role first.
+ */
+export async function provisionParentWithCommonPassword(
+  ctx: SessionContext,
+  input: { phone: string; fullName: string; email?: string | null; passwordHash: string },
+): Promise<{ userId: string; created: boolean }> {
+  const institute = ctx.institute!.id;
+  const email = input.email?.trim().toLowerCase() || null;
+  const result = await asSystem(async (db) => {
+    const existing =
+      (await db.one<{ id: string }>(
+        `select g.profile_id as id from public.guardians g where g.institute_id = $1 and g.phone = $2 and g.profile_id is not null
+         union all
+         select p.id from public.profiles p join public.user_roles r on r.user_id = p.id and r.institute_id = $1 and r.role = 'parent' where p.phone = $2
+         limit 1`,
+        [institute, input.phone],
+      )) ?? (email ? await db.one<{ id: string }>(`select id from auth.users where lower(email) = $1`, [email]) : null);
+
+    let userId: string;
+    let created = false;
+    if (existing) {
+      userId = existing.id;
+      await db.q(`insert into public.profiles (id, email, phone, full_name, status) values ($1, $2, $3, $4, 'active') on conflict (id) do nothing`, [userId, email, input.phone, input.fullName]);
+      await db.q(`update public.profiles set phone = coalesce(phone, $2), full_name = coalesce(nullif(full_name, ''), $3) where id = $1`, [userId, input.phone, input.fullName]);
+      await db.q(`insert into public.memberships (user_id, institute_id, status) values ($1, $2, 'active') on conflict (user_id, institute_id) do nothing`, [userId, institute]);
+    } else {
+      userId = (await db.one<{ id: string }>(
+        `insert into auth.users (email, phone, encrypted_password, raw_user_meta_data) values ($1, $2, $3, jsonb_build_object('full_name', $4::text)) returning id`,
+        [email, input.phone, input.passwordHash, input.fullName],
+      ))!.id;
+      await db.q(`update public.profiles set institute_id = $2, full_name = $3, email = $4, phone = $5, status = 'active' where id = $1`, [userId, institute, input.fullName, email, input.phone]);
+      await db.q(`insert into public.memberships (user_id, institute_id, status) values ($1, $2, 'active') on conflict (user_id, institute_id) do nothing`, [userId, institute]);
+      created = true;
+    }
+    await db.q(
+      `insert into public.user_roles (user_id, institute_id, role, created_by) values ($1, $2, 'parent', $3) on conflict (user_id, institute_id, role) do nothing`,
+      [userId, institute, ctx.userId],
+    );
+    await db.q(`update public.guardians set profile_id = $3 where institute_id = $1 and phone = $2 and profile_id is null`, [institute, input.phone, userId]);
+    await audit(db, ctx, created ? "account_created" : "role_granted", userId, { role: "parent", phone: input.phone, mode: "common_password" });
+    return { userId, created };
+  }, ctx);
+  forgetUser(result.userId);
+  return result;
+}
+
+/** Set a parent's password back to the institute's common password (admin action). */
+export async function resetToCommonPassword(ctx: SessionContext, userId: string, passwordHash: string) {
+  await asSystem(async (db) => {
+    await db.q(`update auth.users set encrypted_password = $2, updated_at = now() where id = $1`, [userId, passwordHash]);
+    await db.q(`update public.memberships set status = 'active' where user_id = $1 and institute_id = $2 and status = 'pending_activation'`, [userId, ctx.institute!.id]);
+    await audit(db, ctx, "password_reset_to_common", userId, { role: "parent" });
+  }, ctx);
+  forgetUser(userId);
+}
