@@ -61,6 +61,43 @@ async function emailForPhone(phone: string, instituteId: string): Promise<string
 const meta = (body: { userAgent?: string; ip?: string }) => ({ userAgent: body.userAgent, ip: body.ip });
 const homeFor = (roles: AppRole[]) => ROLE_HOME[ROLE_PRIORITY.find((r) => roles.includes(r)) ?? "student"];
 
+/**
+ * Logins in this institute that a mobile number can belong to: profiles with that phone,
+ * people records (parent / student / teacher) linked to a login, and logins found via their email.
+ * Parents created with the common password have no email, so the phone is their only identifier.
+ */
+async function usersForPhone(phone: string, instituteId: string): Promise<string[]> {
+  const rows = await sys.q<{ id: string }>(
+    `select p.id from public.memberships m join public.profiles p on p.id = m.user_id where m.institute_id = $2 and p.phone = $1
+     union select profile_id from public.guardians where institute_id = $2 and phone = $1 and profile_id is not null
+     union select profile_id from public.students where institute_id = $2 and phone = $1 and profile_id is not null
+     union select profile_id from public.teachers where institute_id = $2 and phone = $1 and profile_id is not null
+     union select u.id from auth.users u where lower(u.email) in (
+             select lower(email) from public.guardians where institute_id = $2 and phone = $1 and email is not null
+             union select lower(email) from public.students where institute_id = $2 and phone = $1 and email is not null
+             union select lower(email) from public.teachers where institute_id = $2 and phone = $1 and email is not null)
+     limit 5`,
+    [phone, instituteId],
+  );
+  return rows.map((r) => r.id);
+}
+
+/** Mobile-number sign-in: the password picks the login when a number is shared (e.g. a parent and a child). */
+async function verifyPhoneLogin(phone: string, instituteId: string, password: string) {
+  const ids = await usersForPhone(phone, instituteId);
+  if (!ids.length) return null;
+  const users = await sys.q<{ id: string; email: string | null; encrypted_password: string | null; banned_until: Date | null }>(
+    `select id, email, encrypted_password, banned_until from auth.users where id = any($1::uuid[])`,
+    [ids],
+  );
+  for (const u of users) {
+    if (!(await verifyPassword(password, u.encrypted_password))) continue;
+    if (u.banned_until && u.banned_until > new Date()) throw badRequest(STATUS_MESSAGES.suspended);
+    return u;
+  }
+  return null;
+}
+
 async function verifyLogin(email: string, password: string) {
   const user = await sys.one<{ id: string; encrypted_password: string | null; banned_until: Date | null }>(
     `select id, encrypted_password, banned_until from auth.users where lower(email) = $1`,
@@ -108,15 +145,12 @@ authRouter.post("/login", async (req, res) => {
     if (!body.identifier.includes("@")) {
       phone = normalizePhone(body.identifier);
       if (!/^\d{10}$/.test(phone)) throw badRequest(GENERIC);
-      const resolved = await emailForPhone(phone, inst.id);
-      if (!resolved) {
-        loginThrottle.fail(throttleKey);
-        throw badRequest(GENERIC);
-      }
-      email = resolved;
+      const found = await verifyPhoneLogin(phone, inst.id, body.password);
+      user = found;
+      email = found?.email?.toLowerCase() ?? "";
+    } else {
+      user = await verifyLogin(email, body.password);
     }
-
-    user = await verifyLogin(email, body.password);
     if (!user) {
       loginThrottle.fail(throttleKey);
       throw badRequest(GENERIC);
@@ -197,14 +231,9 @@ authRouter.post("/login", async (req, res) => {
       }
 
       inst = matchingInstitutes[0];
-      const resolved = await emailForPhone(phone, inst.id);
-      if (!resolved) {
-        loginThrottle.fail(throttleKey);
-        throw badRequest(GENERIC);
-      }
-      email = resolved;
-
-      user = await verifyLogin(email, body.password);
+      const found = await verifyPhoneLogin(phone, inst.id, body.password);
+      user = found;
+      email = found?.email?.toLowerCase() ?? "";
       if (!user) {
         loginThrottle.fail(throttleKey);
         throw badRequest(GENERIC);
@@ -218,7 +247,7 @@ authRouter.post("/login", async (req, res) => {
   }
 
   // Make sure a profile exists (older accounts), then link people records of THIS institute if needed.
-  await sys.q(`insert into public.profiles (id, email, phone, status) values ($1, $2, $3, 'active') on conflict (id) do nothing`, [user.id, email, phone]);
+  await sys.q(`insert into public.profiles (id, email, phone, status) values ($1, $2, $3, 'active') on conflict (id) do nothing`, [user.id, email || null, phone]);
   let m = await membershipOf(user.id, inst.id);
   if (!m || !m.roles?.length) {
     await healUserRoles(user.id, inst.id, email, phone);
@@ -228,13 +257,12 @@ authRouter.post("/login", async (req, res) => {
   if (m.status !== "active") throw badRequest(STATUS_MESSAGES[m.status] ?? STATUS_MESSAGES.pending_activation);
   if (!m.roles?.length) throw badRequest(STATUS_MESSAGES.no_role);
 
-  const session = await createSession(user.id, body.remember, meta(body), { instituteId: inst.id });
-  await sys.q(
-    `update public.profiles set last_login_at = now(), institute_id = $2 where id = $1`,
-    [user.id, inst.id],
-  );
-  await sys.q(`update public.memberships set last_login_at = now() where user_id = $1 and institute_id = $2`, [user.id, inst.id]);
-  await sys.q(`insert into public.audit_logs (institute_id, user_id, action, entity, entity_id) values ($1, $2::uuid, 'login', 'auth', $2::text)`, [inst.id, user.id]);
+  const [session] = await Promise.all([
+    createSession(user.id, body.remember, meta(body), { instituteId: inst.id }),
+    sys.q(`update public.profiles set last_login_at = now(), institute_id = $2 where id = $1`, [user.id, inst.id]),
+    sys.q(`update public.memberships set last_login_at = now() where user_id = $1 and institute_id = $2`, [user.id, inst.id]),
+    sys.q(`insert into public.audit_logs (institute_id, user_id, action, entity, entity_id) values ($1, $2::uuid, 'login', 'auth', $2::text)`, [inst.id, user.id]),
+  ]);
   const roles = ROLE_PRIORITY.filter((r) => m!.roles!.includes(r));
   res.json({ ...session, roles, home: homeFor(roles), institute: { name: inst.name, code: inst.code } });
 });

@@ -32,18 +32,20 @@ notificationsRouter.get(
   h(async ({ req, db, ctx }) => {
     const { limit, offset } = paging(req, 25);
     const unreadOnly = qs(req, "filter") === "unread";
-    const rows = await db.q<{ total_count: number }>(
-      `select id, type, title, body, link, read_at, created_at, count(*) over() as total_count
-         from public.notifications
-        where user_id = $1 and ($2::boolean is false or read_at is null)
-        order by created_at desc limit $3 offset $4`,
-      [ctx.userId, unreadOnly, limit, offset],
-    );
-    const extra = await db.one<{ unread: number; prefs: { type: string; in_app: boolean }[] }>(
-      `select (select count(*) from public.notifications where user_id = $1 and read_at is null)::int as unread,
-              coalesce((select json_agg(json_build_object('type', type, 'in_app', in_app)) from public.notification_preferences where user_id = $1), '[]') as prefs`,
-      [ctx.userId],
-    );
+    const [rows, extra] = await Promise.all([
+      db.q<{ total_count: number }>(
+        `select id, type, title, body, link, read_at, created_at, count(*) over() as total_count
+           from public.notifications
+          where user_id = $1 and ($2::boolean is false or read_at is null)
+          order by created_at desc, id limit $3 offset $4`,
+        [ctx.userId, unreadOnly, limit, offset],
+      ),
+      db.one<{ unread: number; prefs: { type: string; in_app: boolean }[] }>(
+        `select (select count(*) from public.notifications where user_id = $1 and read_at is null)::int as unread,
+                coalesce((select json_agg(json_build_object('type', type, 'in_app', in_app)) from public.notification_preferences where user_id = $1), '[]') as prefs`,
+        [ctx.userId],
+      ),
+    ]);
     return { ...withCount(rows), unread: extra?.unread ?? 0, prefs: extra?.prefs ?? [] };
   }),
 );

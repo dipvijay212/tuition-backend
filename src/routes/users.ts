@@ -28,7 +28,7 @@ usersRouter.get(
           and ($2::text is null or p.full_name ilike $2 or p.email ilike $2 or p.phone ilike $2)
           and ($3::text is null or m.status::text = $3)
           and ($4::text is null or exists (select 1 from public.user_roles r where r.user_id = p.id and r.institute_id = $1 and r.role::text = $4))
-        order by p.full_name limit $5 offset $6`,
+        order by p.full_name, p.id limit $5 offset $6`,
       [inst, q ? like(q) : null, qs(req, "status") ?? null, role, limit, offset],
     );
     return withCount(rows);
@@ -48,7 +48,7 @@ usersRouter.get(
         where a.institute_id = $1 and ($2::text is null or a.action ilike $2) and ($3::text is null or a.entity = $3)
           and ($4::date is null or a.created_at >= ($4::date::timestamp at time zone 'Asia/Kolkata'))
           and ($5::date is null or a.created_at < (($5::date + 1)::timestamp at time zone 'Asia/Kolkata'))
-        order by a.created_at desc limit $6 offset $7`,
+        order by a.created_at desc, a.id desc limit $6 offset $7`,
       [inst, q ? like(q) : null, qs(req, "entity") ?? null, qs(req, "from") ?? null, qs(req, "to") ?? null, limit, offset],
     );
     return withCount(rows);

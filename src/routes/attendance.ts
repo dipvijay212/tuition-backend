@@ -31,17 +31,27 @@ const SESSION_FROM = `public.class_sessions s join public.batches b on b.id = s.
   left join public.subjects sj on sj.id = s.subject_id left join public.teachers t on t.id = s.teacher_id`;
 type SessionRow = { id: string; batch_id: string; session_date: string; attendance_submitted_at: string | null; batch_name: string; subject_name: string | null; teacher_name: string | null };
 
-/** Session + roster of students active in the batch on that date, with any saved marks. */
-async function roster(db: Db, s: SessionRow) {
-  const students = await db.q<{ id: string; full_name: string; admission_no: string; status: string | null; remarks: string | null }>(
-    `select st.id, st.full_name, st.admission_no, a.status, a.remarks
-       from public.student_batches sb join public.students st on st.id = sb.student_id
-       left join public.attendance a on a.session_id = $3 and a.student_id = st.id
-      where sb.batch_id = $1 and sb.status = 'active' and sb.start_date <= $2 and (sb.end_date is null or sb.end_date >= $2) and st.status = 'active'
+type RosterRow = { id: string | null; full_name: string; admission_no: string; status: string | null; remarks: string | null; marked: number };
+
+/** Students active in the session's batch on its date, with any saved marks (always at least one row, for the marked count). */
+const rosterRows = (db: Db, sessionId: string) =>
+  db.q<RosterRow>(
+    `select st.id, st.full_name, st.admission_no, st.mark as status, st.remarks,
+            (select count(*)::int from public.attendance x where x.session_id = cs.id) as marked
+       from public.class_sessions cs
+       left join lateral (
+         select st.id, st.full_name, st.admission_no, a.status as mark, a.remarks
+           from public.student_batches sb join public.students st on st.id = sb.student_id
+           left join public.attendance a on a.session_id = cs.id and a.student_id = st.id
+          where sb.batch_id = cs.batch_id and sb.status = 'active' and sb.start_date <= cs.session_date
+            and (sb.end_date is null or sb.end_date >= cs.session_date) and st.status = 'active') st on true
+      where cs.id = $1
       order by st.full_name`,
-    [s.batch_id, s.session_date, s.id],
+    [sessionId],
   );
-  const marked = await db.one<{ n: number }>(`select count(*)::int as n from public.attendance where session_id = $1`, [s.id]);
+
+function roster(s: SessionRow, rows: RosterRow[]) {
+  const students = rows.filter((r): r is RosterRow & { id: string } => r.id !== null);
   return {
     sessionId: s.id,
     batchId: s.batch_id,
@@ -49,7 +59,7 @@ async function roster(db: Db, s: SessionRow) {
     sessionDate: s.session_date,
     subjectName: s.subject_name,
     teacherName: s.teacher_name,
-    isAlreadyMarked: !!s.attendance_submitted_at || (marked?.n ?? 0) > 0,
+    isAlreadyMarked: !!s.attendance_submitted_at || (rows[0]?.marked ?? 0) > 0,
     students: students.map((st) => ({ id: st.id, full_name: st.full_name, admission_no: st.admission_no, status: st.status ?? "present", remarks: st.remarks ?? "" })),
   };
 }
@@ -78,7 +88,7 @@ attendanceRouter.post(
       );
       s = await db.one<SessionRow>(`select ${SESSION_SELECT} from ${SESSION_FROM} where s.id = $1`, [created!.id]);
     }
-    return roster(db, s!);
+    return roster(s!, await rosterRows(db, s!.id));
   }),
 );
 
@@ -87,10 +97,14 @@ attendanceRouter.get(
   staff,
   h(async ({ req, db, ctx, inst }) => {
     const id = z.uuid().parse(req.params.id);
-    const s = await db.one<SessionRow>(`select ${SESSION_SELECT} from ${SESSION_FROM} where s.id = $1 and s.institute_id = $2`, [id, inst]);
+    const [s, allowed, students] = await Promise.all([
+      db.one<SessionRow>(`select ${SESSION_SELECT} from ${SESSION_FROM} where s.id = $1 and s.institute_id = $2`, [id, inst]),
+      db.one(`select 1 from public.class_sessions s where s.id = $1 and s.institute_id = $2 and ($3::boolean or s.batch_id in (select public.my_batch_ids()))`, [id, inst, isAdmin(ctx)]),
+      rosterRows(db, id),
+    ]);
     if (!s) throw notFound("Class session not found");
-    await assertBatchAccess(db, ctx, s.batch_id);
-    return roster(db, s);
+    if (!allowed) throw forbidden();
+    return roster(s, students);
   }),
 );
 
@@ -165,8 +179,8 @@ attendanceRouter.get(
     return db.q(
       `select c.id, c.name, c.description, c.sort_order, c.status,
               case when y.id is null then null else json_build_object('name', y.name) end as academic_years,
-              coalesce((select json_agg(json_build_object('id', b.id, 'status', b.status)) from public.batches b where b.class_id = c.id), '[]') as batches,
-              coalesce((select json_agg(json_build_object('id', s.id, 'status', s.status)) from public.students s where s.class_id = c.id), '[]') as students
+              (select count(*)::int from public.batches b where b.class_id = c.id and b.status = 'active') as batch_count,
+              (select count(*)::int from public.students s where s.class_id = c.id and s.status = 'active') as student_count
          from public.classes c left join public.academic_years y on y.id = c.academic_year_id
         where c.institute_id = $1 and c.status = 'active' and ($2::text is null or c.name ilike $2)
         order by c.sort_order, c.name`,
@@ -184,34 +198,36 @@ attendanceRouter.get(
     const classId = z.uuid().parse(req.params.id);
     const { limit, offset } = paging(req);
     const today = todaySql.replace("$TZ", "$2");
-    const batches = await db.q(
-      `select b.id, b.class_id, b.name, b.capacity, b.room, b.status, b.class_days, b.start_time, b.end_time,
-              coalesce((select json_agg(json_build_object('is_active', tb.is_active, 'teachers', json_build_object('id', t.id, 'full_name', t.full_name)))
-                          from public.teacher_batches tb join public.teachers t on t.id = tb.teacher_id where tb.batch_id = b.id), '[]') as teacher_batches,
-              coalesce((select json_agg(json_build_object('id', sb.id, 'status', sb.status, 'student_id', sb.student_id)) from public.student_batches sb where sb.batch_id = b.id), '[]') as student_batches
-         from public.batches b where b.class_id = $1 and b.institute_id = $3 and b.status = 'active' and $2::text is not null order by b.name`,
-      [classId, ctx.timezone, inst],
-    );
-    const subjects = await db.q(`select id, name, class_id from public.subjects where institute_id = $2 and (class_id = $1 or class_id is null) order by name`, [classId, inst]);
-    const todaySessions = await db.q(
-      `select s.id, s.batch_id, s.session_date, s.attendance_submitted_at, s.status, ${ATT_JSON}
-         from public.class_sessions s join public.batches b on b.id = s.batch_id
-        where b.class_id = $1 and b.status = 'active' and s.institute_id = $3 and s.session_date = ${today}`,
-      [classId, ctx.timezone, inst],
-    );
-    const history = await db.q<{ total_count: number }>(
-      `select s.id, s.batch_id, s.session_date, s.start_time, s.end_time, s.room, s.status, s.attendance_submitted_at,
-              json_build_object('id', b.id, 'name', b.name) as batches,
-              case when sj.id is null then null else json_build_object('name', sj.name) end as subjects,
-              case when t.id is null then null else json_build_object('full_name', t.full_name) end as teachers,
-              ${ATT_JSON}, count(*) over() as total_count
-         from public.class_sessions s join public.batches b on b.id = s.batch_id
-         left join public.subjects sj on sj.id = s.subject_id left join public.teachers t on t.id = s.teacher_id
-        where b.class_id = $1 and b.status = 'active' and s.institute_id = $3 and s.session_date <= ${today}
-          and ($4::uuid is null or s.batch_id = $4) and ($5::date is null or s.session_date = $5)
-        order by s.session_date desc limit $6 offset $7`,
-      [classId, ctx.timezone, inst, qs(req, "batch") ?? null, qs(req, "date") ?? null, limit, offset],
-    );
+    const [batches, subjects, todaySessions, history] = await Promise.all([
+      db.q(
+        `select b.id, b.class_id, b.name, b.capacity, b.room, b.status, b.class_days, b.start_time, b.end_time,
+                coalesce((select json_agg(json_build_object('is_active', tb.is_active, 'teachers', json_build_object('id', t.id, 'full_name', t.full_name)))
+                            from public.teacher_batches tb join public.teachers t on t.id = tb.teacher_id where tb.batch_id = b.id), '[]') as teacher_batches,
+                coalesce((select json_agg(json_build_object('id', sb.id, 'status', sb.status, 'student_id', sb.student_id)) from public.student_batches sb where sb.batch_id = b.id), '[]') as student_batches
+           from public.batches b where b.class_id = $1 and b.institute_id = $3 and b.status = 'active' and $2::text is not null order by b.name`,
+        [classId, ctx.timezone, inst],
+      ),
+      db.q(`select id, name, class_id from public.subjects where institute_id = $2 and (class_id = $1 or class_id is null) order by name`, [classId, inst]),
+      db.q(
+        `select s.id, s.batch_id, s.session_date, s.attendance_submitted_at, s.status, ${ATT_JSON}
+           from public.class_sessions s join public.batches b on b.id = s.batch_id
+          where b.class_id = $1 and b.status = 'active' and s.institute_id = $3 and s.session_date = ${today}`,
+        [classId, ctx.timezone, inst],
+      ),
+      db.q<{ total_count: number }>(
+        `select s.id, s.batch_id, s.session_date, s.start_time, s.end_time, s.room, s.status, s.attendance_submitted_at,
+                json_build_object('id', b.id, 'name', b.name) as batches,
+                case when sj.id is null then null else json_build_object('name', sj.name) end as subjects,
+                case when t.id is null then null else json_build_object('full_name', t.full_name) end as teachers,
+                ${ATT_JSON}, count(*) over() as total_count
+           from public.class_sessions s join public.batches b on b.id = s.batch_id
+           left join public.subjects sj on sj.id = s.subject_id left join public.teachers t on t.id = s.teacher_id
+          where b.class_id = $1 and b.status = 'active' and s.institute_id = $3 and s.session_date <= ${today}
+            and ($4::uuid is null or s.batch_id = $4) and ($5::date is null or s.session_date = $5)
+          order by s.session_date desc, s.start_time desc, s.id limit $6 offset $7`,
+        [classId, ctx.timezone, inst, qs(req, "batch") ?? null, qs(req, "date") ?? null, limit, offset],
+      ),
+    ]);
     return { batches, subjects, todaySessions, history: withCount(history) };
   }),
 );
@@ -223,31 +239,33 @@ attendanceRouter.get(
   h(async ({ req, db, ctx }) => {
     const { limit, offset } = paging(req);
     const today = todaySql.replace("$TZ", "$1");
-    const batches = await db.q(
-      `select b.id, b.name, b.room, b.status, b.class_days, b.start_time, b.end_time, b.capacity,
-              case when c.id is null then null else json_build_object('id', c.id, 'name', c.name) end as classes,
-              coalesce((select json_agg(json_build_object('status', sb.status)) from public.student_batches sb where sb.batch_id = b.id), '[]') as student_batches,
-              coalesce((select json_agg(json_build_object('subjects', json_build_object('id', sj.id, 'name', sj.name))) from public.batch_subjects bs join public.subjects sj on sj.id = bs.subject_id where bs.batch_id = b.id), '[]') as batch_subjects
-         from public.batches b left join public.classes c on c.id = b.class_id
-        where b.status = 'active' and b.id in (select public.my_batch_ids()) and $1::text is not null order by b.name`,
-      [ctx.timezone],
-    );
-    const todaySessions = await db.q(
-      `select s.id, s.batch_id, s.session_date, s.attendance_submitted_at, s.status, ${ATT_JSON}
-         from public.class_sessions s where s.batch_id in (select public.my_batch_ids()) and s.session_date = ${today}`,
-      [ctx.timezone],
-    );
-    const history = await db.q<{ total_count: number }>(
-      `select s.id, s.batch_id, s.session_date, s.start_time, s.end_time, s.room, s.status, s.attendance_submitted_at,
-              json_build_object('id', b.id, 'name', b.name) as batches,
-              case when sj.id is null then null else json_build_object('name', sj.name) end as subjects,
-              ${ATT_JSON}, count(*) over() as total_count
-         from public.class_sessions s join public.batches b on b.id = s.batch_id left join public.subjects sj on sj.id = s.subject_id
-        where s.batch_id in (select public.my_batch_ids()) and s.session_date <= ${today}
-          and ($2::uuid is null or s.batch_id = $2) and ($3::date is null or s.session_date = $3)
-        order by s.session_date desc limit $4 offset $5`,
-      [ctx.timezone, qs(req, "batch") ?? null, qs(req, "date") ?? null, limit, offset],
-    );
+    const [batches, todaySessions, history] = await Promise.all([
+      db.q(
+        `select b.id, b.name, b.room, b.status, b.class_days, b.start_time, b.end_time, b.capacity,
+                case when c.id is null then null else json_build_object('id', c.id, 'name', c.name) end as classes,
+                coalesce((select json_agg(json_build_object('status', sb.status)) from public.student_batches sb where sb.batch_id = b.id), '[]') as student_batches,
+                coalesce((select json_agg(json_build_object('subjects', json_build_object('id', sj.id, 'name', sj.name))) from public.batch_subjects bs join public.subjects sj on sj.id = bs.subject_id where bs.batch_id = b.id), '[]') as batch_subjects
+           from public.batches b left join public.classes c on c.id = b.class_id
+          where b.status = 'active' and b.id in (select public.my_batch_ids()) and $1::text is not null order by b.name`,
+        [ctx.timezone],
+      ),
+      db.q(
+        `select s.id, s.batch_id, s.session_date, s.attendance_submitted_at, s.status, ${ATT_JSON}
+           from public.class_sessions s where s.batch_id in (select public.my_batch_ids()) and s.session_date = ${today}`,
+        [ctx.timezone],
+      ),
+      db.q<{ total_count: number }>(
+        `select s.id, s.batch_id, s.session_date, s.start_time, s.end_time, s.room, s.status, s.attendance_submitted_at,
+                json_build_object('id', b.id, 'name', b.name) as batches,
+                case when sj.id is null then null else json_build_object('name', sj.name) end as subjects,
+                ${ATT_JSON}, count(*) over() as total_count
+           from public.class_sessions s join public.batches b on b.id = s.batch_id left join public.subjects sj on sj.id = s.subject_id
+          where s.batch_id in (select public.my_batch_ids()) and s.session_date <= ${today}
+            and ($2::uuid is null or s.batch_id = $2) and ($3::date is null or s.session_date = $3)
+          order by s.session_date desc, s.start_time desc, s.id limit $4 offset $5`,
+        [ctx.timezone, qs(req, "batch") ?? null, qs(req, "date") ?? null, limit, offset],
+      ),
+    ]);
     return { batches, todaySessions, history: withCount(history) };
   }),
 );

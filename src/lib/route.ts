@@ -10,7 +10,8 @@ export type Handler<T> = (x: { req: Request; ctx: Ctx; db: Db; inst: string }) =
 export function h<T>(fn: Handler<T>): RequestHandler {
   return async (req, res) => {
     const ctx = ctxOf(req);
-    const out = await asUser(ctx, (db) => fn({ req, ctx, db, inst: ctx.institute.id }));
+    // GET handlers only read, so their response need not wait for the closing commit.
+    const out = await asUser(ctx, (db) => fn({ req, ctx, db, inst: ctx.institute.id }), { read: req.method === "GET" || req.method === "HEAD" });
     res.json(out === undefined ? { ok: true } : out);
   };
 }

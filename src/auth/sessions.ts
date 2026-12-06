@@ -14,11 +14,13 @@ export async function createSession(
 ) {
   const token = newToken();
   const expiresAt = new Date(Date.now() + sessionTtl(persistent));
-  await sys.q(
-    `insert into auth.sessions (user_id, token_hash, persistent, expires_at, user_agent, ip, institute_id, platform) values ($1, $2, $3, $4, $5, $6, $7, $8)`,
-    [userId, hashToken(token), persistent, expiresAt, meta.userAgent?.slice(0, 300) ?? null, meta.ip ?? null, scope.instituteId ?? null, !!scope.platform],
-  );
-  await sys.q(`update auth.users set last_sign_in_at = now() where id = $1`, [userId]);
+  await Promise.all([
+    sys.q(
+      `insert into auth.sessions (user_id, token_hash, persistent, expires_at, user_agent, ip, institute_id, platform) values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [userId, hashToken(token), persistent, expiresAt, meta.userAgent?.slice(0, 300) ?? null, meta.ip ?? null, scope.instituteId ?? null, !!scope.platform],
+    ),
+    sys.q(`update auth.users set last_sign_in_at = now() where id = $1`, [userId]),
+  ]);
   return { token, expiresAt, persistent };
 }
 
@@ -35,15 +37,24 @@ function remember(hash: string, v: Cached) {
   if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value!);
   cache.set(hash, v);
 }
+// Bumped on every invalidation; lookups already in flight then neither get cached nor shared with later requests.
+let epoch = 0;
+function invalidated() {
+  epoch++;
+  inflight.clear();
+}
 /** Drop cached contexts for a user (status/role/password changes). */
 export function forgetUser(userId: string) {
+  invalidated();
   for (const [k, v] of cache) if (v.ctx.userId === userId) cache.delete(k);
 }
 /** Drop cached contexts for everyone in an institute (plan/subscription/suspension changes). */
 export function forgetInstitute(instituteId: string) {
+  invalidated();
   for (const [k, v] of cache) if (v.ctx.institute?.id === instituteId || v.ctx.profile.institute_id === instituteId) cache.delete(k);
 }
 const forgetSession = (sessionId: string) => {
+  invalidated();
   for (const [k, v] of cache) if (v.sessionId === sessionId) cache.delete(k);
 };
 
@@ -58,16 +69,35 @@ export async function resolveSession(token: string): Promise<{ sessionId: string
   const hit = cache.get(hash);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return { sessionId: hit.sessionId, ctx: hit.ctx };
 
+  // A page makes several API calls at once: they share one lookup.
+  let p = inflight.get(hash);
+  if (!p) {
+    p = loadSession(hash).finally(() => {
+      if (inflight.get(hash) === p) inflight.delete(hash);
+    });
+    inflight.set(hash, p);
+  }
+  return p;
+}
+
+const inflight = new Map<string, Promise<{ sessionId: string; ctx: SessionContext } | null>>();
+
+async function loadSession(hash: string) {
+  const startedAt = epoch;
   const row = await sys.one<ContextRow>(CONTEXT_SQL, [hash]);
   if (!row) {
     cache.delete(hash);
     return null;
   }
   if (Date.now() - new Date(row.last_seen_at).getTime() > 60 * 60 * 1000) {
-    await sys.q(`update auth.sessions set last_seen_at = now(), expires_at = $2 where id = $1`, [row.session_id, new Date(Date.now() + sessionTtl(row.persistent))]);
+    // Sliding expiry is housekeeping: don't make the user wait for it.
+    void sys
+      .q(`update auth.sessions set last_seen_at = now(), expires_at = $2 where id = $1`, [row.session_id, new Date(Date.now() + sessionTtl(row.persistent))])
+      .catch((e) => console.error("[auth] session refresh failed", e));
   }
   const ctx = buildContext(row);
-  remember(hash, { sessionId: row.session_id, ctx, at: Date.now() });
+  // Don't cache a context that was read before something was revoked.
+  if (startedAt === epoch) remember(hash, { sessionId: row.session_id, ctx, at: Date.now() });
   return { sessionId: row.session_id, ctx };
 }
 
@@ -80,15 +110,18 @@ export async function setSessionInstitute(sessionId: string, instituteId: string
 export async function revokeSession(sessionId: string) {
   forgetSession(sessionId);
   await sys.q(`delete from auth.sessions where id = $1`, [sessionId]);
+  forgetSession(sessionId); // also drop anything cached while the change was in flight
 }
 export async function revokeAllSessions(userId: string) {
   forgetUser(userId);
   await sys.q(`delete from auth.sessions where user_id = $1`, [userId]);
+  forgetUser(userId); // also drop anything cached while the change was in flight
 }
 /** Sign a user out of one institute only (their sessions in other institutes keep working). */
 export async function revokeInstituteSessions(userId: string, instituteId: string) {
   forgetUser(userId);
   await sys.q(`delete from auth.sessions where user_id = $1 and institute_id = $2`, [userId, instituteId]);
+  forgetUser(userId); // also drop anything cached while the change was in flight
 }
 export const purgeExpiredSessions = () =>
   sys.q(`delete from auth.sessions where expires_at < now(); delete from auth.one_time_tokens where expires_at < now() - interval '7 days';`);

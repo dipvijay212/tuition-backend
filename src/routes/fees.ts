@@ -16,20 +16,25 @@ const STUDENT_JSON = `json_build_object('id', s.id, 'full_name', s.full_name, 'a
 feesRouter.get(
   "/overview",
   h(async ({ db, inst }) => {
-    const structures = await db.q(
-      `select f.id, f.name, f.fee_type, f.category, f.total_amount, f.installments, f.default_due_day, f.discount_eligible, f.status,
-              case when c.id is null then null else json_build_object('name', c.name) end as classes
-         from public.fee_structures f left join public.classes c on c.id = f.class_id
-        where f.institute_id = $1 order by f.name`,
-      [inst],
-    );
-    const classes = await db.q(`select id, name from public.classes where institute_id = $1 order by name`, [inst]);
-    const obligations = await db.q(
-      `select o.student_id, o.net_amount, o.amount_paid, o.status, ${STUDENT_JSON}
-         from public.fee_obligations o join public.students s on s.id = o.student_id left join public.classes c on c.id = s.class_id
-        where o.institute_id = $1`,
-      [inst],
-    );
+    const [structures, classes, obligations] = await Promise.all([
+      db.q(
+        `select f.id, f.name, f.fee_type, f.category, f.total_amount, f.installments, f.default_due_day, f.discount_eligible, f.status,
+                case when c.id is null then null else json_build_object('name', c.name) end as classes
+           from public.fee_structures f left join public.classes c on c.id = f.class_id
+          where f.institute_id = $1 order by f.name`,
+        [inst],
+      ),
+      db.q(`select id, name from public.classes where institute_id = $1 order by name`, [inst]),
+      // One row per student (totals), not one per installment.
+      db.q(
+        `select o.student_id, o.net_amount, o.amount_paid, ${STUDENT_JSON}
+           from (select student_id, sum(net_amount) as net_amount, sum(amount_paid) as amount_paid
+                   from public.fee_obligations where institute_id = $1 group by student_id) o
+           join public.students s on s.id = o.student_id left join public.classes c on c.id = s.class_id
+          order by s.full_name, s.id`,
+        [inst],
+      ),
+    ]);
     return { structures, classes, obligations };
   }),
 );
@@ -38,21 +43,26 @@ feesRouter.get(
   "/payments",
   h(async ({ req, db, inst }) => {
     const { limit, offset } = paging(req);
-    const rows = await db.q<{ total_count: number }>(
+    const [rows, unpaid] = await Promise.all([
+      db.q<{ total_count: number }>(
       `select p.id, p.amount, p.payment_date, p.method, p.reference, p.remarks, p.status, ${STUDENT_JSON},
               (select json_build_object('receipt_no', r.receipt_no, 'snapshot', r.snapshot) from public.receipts r where r.payment_id = p.id limit 1) as receipts,
               count(*) over() as total_count
          from public.payments p join public.students s on s.id = p.student_id left join public.classes c on c.id = s.class_id
         where p.institute_id = $1 and ($2::text is null or p.method::text = $2)
-        order by p.payment_date desc, p.created_at desc limit $3 offset $4`,
+        order by p.payment_date desc, p.created_at desc, p.id limit $3 offset $4`,
       [inst, qs(req, "method") ?? null, limit, offset],
-    );
-    const unpaid = await db.q(
-      `select o.student_id, o.net_amount, o.amount_paid, ${STUDENT_JSON}
-         from public.fee_obligations o join public.students s on s.id = o.student_id left join public.classes c on c.id = s.class_id
-        where o.institute_id = $1 and o.status in ('unpaid', 'partially_paid')`,
-      [inst],
-    );
+    ),
+      // Students with dues (totals), for the "record payment" picker.
+      db.q(
+        `select o.student_id, o.net_amount, o.amount_paid, ${STUDENT_JSON}
+           from (select student_id, sum(net_amount) as net_amount, sum(amount_paid) as amount_paid
+                   from public.fee_obligations where institute_id = $1 and status in ('unpaid', 'partially_paid') group by student_id) o
+           join public.students s on s.id = o.student_id left join public.classes c on c.id = s.class_id
+          order by s.full_name, s.id`,
+        [inst],
+      ),
+    ]);
     return { ...withCount(rows), unpaid };
   }),
 );

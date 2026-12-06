@@ -29,7 +29,7 @@ teachersRouter.get(
          from public.teachers t
         where t.institute_id = $1 and ($2::text is null or t.full_name ilike $2 or t.phone ilike $2 or t.email ilike $2)
           and ($3::text is null or t.employment_status::text = $3)
-        order by t.full_name limit $4 offset $5`,
+        order by t.full_name, t.id limit $4 offset $5`,
       [inst, q ? like(q) : null, qs(req, "status") ?? null, limit, offset],
     );
     return withCount(rows);
@@ -64,20 +64,21 @@ teachersRouter.get(
   admin,
   h(async ({ req, db, inst }) => {
     const id = z.uuid().parse(req.params.id);
-    const t = await db.one<{ photo_path: string | null; subject_ids: string[] }>(`select * from public.teachers where id = $1 and institute_id = $2`, [id, inst]);
+    const [t, subjects, batches, attendance] = await Promise.all([
+      db.one<{ photo_path: string | null; subject_ids: string[] }>(`select * from public.teachers where id = $1 and institute_id = $2`, [id, inst]),
+      db.q(`select id, name from public.subjects where institute_id = $2 and id = any(coalesce((select tt.subject_ids from public.teachers tt where tt.id = $1 and tt.institute_id = $2), '{}'::uuid[]))`, [id, inst]),
+      db.q(
+          `select tb.id, tb.start_date, tb.is_active,
+                  json_build_object('id', b.id, 'name', b.name, 'start_time', b.start_time, 'end_time', b.end_time, 'class_days', b.class_days,
+                    'classes', case when c.id is null then null else json_build_object('name', c.name) end,
+                    'student_batches', json_build_array(json_build_object('count', (select count(*) from public.student_batches sb where sb.batch_id = b.id)))) as batches
+             from public.teacher_batches tb join public.batches b on b.id = tb.batch_id left join public.classes c on c.id = b.class_id
+            where tb.teacher_id = $1 order by tb.is_active desc`,
+          [id],
+      ),
+      db.q(`select attendance_date, status, remarks from public.teacher_attendance where teacher_id = $1 order by attendance_date desc limit 10`, [id]),
+    ]);
     if (!t) return { teacher: null };
-    // Sequential: one connection per transaction (parallel queries on one pg client are deprecated and break in pg@9).
-    const subjects = await db.q(`select id, name from public.subjects where id = any($1::uuid[]) and institute_id = $2`, [t.subject_ids ?? [], inst]);
-    const batches = await db.q(
-        `select tb.id, tb.start_date, tb.is_active,
-                json_build_object('id', b.id, 'name', b.name, 'start_time', b.start_time, 'end_time', b.end_time, 'class_days', b.class_days,
-                  'classes', case when c.id is null then null else json_build_object('name', c.name) end,
-                  'student_batches', json_build_array(json_build_object('count', (select count(*) from public.student_batches sb where sb.batch_id = b.id)))) as batches
-           from public.teacher_batches tb join public.batches b on b.id = tb.batch_id left join public.classes c on c.id = b.class_id
-          where tb.teacher_id = $1 order by tb.is_active desc`,
-        [id],
-    );
-    const attendance = await db.q(`select attendance_date, status, remarks from public.teacher_attendance where teacher_id = $1 order by attendance_date desc limit 10`, [id]);
     return { teacher: t, subjects, batches, attendance, photoUrl: t.photo_path ? signedUrl(t.photo_path) : null };
   }),
 );

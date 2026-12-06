@@ -69,7 +69,7 @@ platformRouter.get("/institutes", async (req, res) => {
       where ($1::text is null or i.name ilike $1 or i.code ilike $1 or i.email ilike $1 or i.phone ilike $1)
         and ($2::text is null or a.access = $2)
         and ($3::text is null or a.plan_code = $3)
-      order by i.created_at desc
+      order by i.created_at desc, i.id
       limit $4 offset $5`,
     [q ? like(q) : null, qs(req, "access") ?? null, qs(req, "plan") ?? null, limit, offset],
   );

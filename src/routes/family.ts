@@ -49,9 +49,12 @@ familyRouter.get(
   "/students/:id/dashboard",
   h(async ({ req, db, ctx }) => {
     const id = z.uuid().parse(req.params.id);
-    await assertCanView(db, id);
-    const d = await db.one<{ d: unknown }>(`select public.family_dashboard($1) as d`, [id]);
-    const notes = await db.q(`select id, title, body, created_at from public.notifications where user_id = $1 order by created_at desc limit 5`, [ctx.userId]);
+    const [, d, notes] = await Promise.all([
+      assertCanView(db, id),
+      // The function raises for a student the caller may not see; the guard keeps the friendly "not found" answer.
+      db.one<{ d: unknown }>(`select case when $1::uuid in ${MINE} then public.family_dashboard($1) end as d`, [id]),
+      db.q(`select id, title, body, created_at from public.notifications where user_id = $1 order by created_at desc limit 5`, [ctx.userId]),
+    ]);
     return { dashboard: d?.d, notes };
   }),
 );
@@ -60,8 +63,9 @@ familyRouter.get(
   "/students/:id/details",
   h(async ({ req, db }) => {
     const id = z.uuid().parse(req.params.id);
-    await assertCanView(db, id);
-    return db.one(
+    const [, details] = await Promise.all([
+      assertCanView(db, id),
+      db.one(
       `select (select json_build_object('full_name', s.full_name, 'admission_no', s.admission_no, 'date_of_birth', s.date_of_birth, 'gender', s.gender, 'blood_group', s.blood_group,
                  'school_name', s.school_name, 'admission_date', s.admission_date, 'address', s.address, 'city', s.city, 'status', s.status,
                  'classes', (select json_build_object('name', c.name) from public.classes c where c.id = s.class_id),
@@ -72,7 +76,9 @@ familyRouter.get(
               coalesce((select json_agg(json_build_object('id', ps.id, 'relationship', ps.relationship, 'guardians', json_build_object('full_name', g.full_name, 'phone', g.phone)))
                  from public.parent_students ps join public.guardians g on g.id = ps.guardian_id where ps.student_id = $1), '[]') as parents`,
       [id],
-    );
+      ),
+    ]);
+    return details;
   }),
 );
 
@@ -83,7 +89,7 @@ familyRouter.get(
       `select a.id, a.session_date, a.status, a.remarks, json_build_object('full_name', s.full_name) as students,
               case when b.id is null then null else json_build_object('name', b.name) end as batches
          from public.attendance a join public.students s on s.id = a.student_id left join public.batches b on b.id = a.batch_id
-        where a.student_id in ${MINE} order by a.session_date desc`,
+        where a.student_id in ${MINE} order by a.session_date desc, a.id`,
     ),
   ),
 );
@@ -91,19 +97,21 @@ familyRouter.get(
 familyRouter.get(
   "/fees",
   h(async ({ db }) => {
-    const obligations = await db.q(
-      `select o.id, o.installment_no, o.category, o.description, o.due_date, o.gross_amount, o.discount_amount, o.net_amount, o.amount_paid, o.status,
-              json_build_object('full_name', s.full_name) as students
-         from public.fee_obligations o join public.students s on s.id = o.student_id
-        where o.student_id in ${MINE} order by o.due_date`,
-    );
-    const payments = await db.q(
-      `select p.id, p.amount, p.payment_date, p.method, p.reference, p.status,
-              json_build_object('full_name', s.full_name, 'admission_no', s.admission_no) as students,
-              (select json_build_object('receipt_no', r.receipt_no) from public.receipts r where r.payment_id = p.id limit 1) as receipts
-         from public.payments p join public.students s on s.id = p.student_id
-        where p.student_id in ${MINE} order by p.payment_date desc`,
-    );
+    const [obligations, payments] = await Promise.all([
+      db.q(
+        `select o.id, o.installment_no, o.category, o.description, o.due_date, o.gross_amount, o.discount_amount, o.net_amount, o.amount_paid, o.status,
+                json_build_object('full_name', s.full_name) as students
+           from public.fee_obligations o join public.students s on s.id = o.student_id
+          where o.student_id in ${MINE} order by o.due_date, o.id`,
+      ),
+      db.q(
+        `select p.id, p.amount, p.payment_date, p.method, p.reference, p.status,
+                json_build_object('full_name', s.full_name, 'admission_no', s.admission_no) as students,
+                (select json_build_object('receipt_no', r.receipt_no) from public.receipts r where r.payment_id = p.id limit 1) as receipts
+           from public.payments p join public.students s on s.id = p.student_id
+          where p.student_id in ${MINE} order by p.payment_date desc, p.id`,
+      ),
+    ]);
     return { obligations, payments };
   }),
 );

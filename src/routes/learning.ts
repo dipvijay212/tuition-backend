@@ -38,20 +38,22 @@ learningRouter.get(
     const { limit, offset } = paging(req);
     const q = qs(req, "q");
     const admin = isAdmin(ctx);
-    const rows = await db.q<{ total_count: number }>(
-      `select h.id, h.title, h.description, h.assigned_date, h.due_at, h.batch_id, h.subject_id,
-              json_build_object('id', b.id, 'name', b.name, 'classes', case when c.id is null then null else json_build_object('name', c.name) end) as batches,
-              ${NAMED("sj")} as subjects,
-              coalesce((select json_agg(json_build_object('status', hs.status)) from public.homework_submissions hs where hs.homework_id = h.id), '[]') as homework_submissions,
-              count(*) over() as total_count
-         from public.homework h join public.batches b on b.id = h.batch_id left join public.classes c on c.id = b.class_id left join public.subjects sj on sj.id = h.subject_id
-        where h.institute_id = $1 and ($2::boolean or h.batch_id in (select public.my_batch_ids()))
-          and ($3::text is null or h.title ilike $3) and ($4::uuid is null or h.batch_id = $4) and ($5::uuid is null or h.subject_id = $5)
-        order by h.due_at desc limit $6 offset $7`,
-      [inst, admin, q ? like(q) : null, qs(req, "batch") ?? null, qs(req, "subject") ?? null, limit, offset],
-    );
-    const batches = admin ? await db.q(`select id, name from public.batches where institute_id = $1 and status = 'active' order by name`, [inst]) : await db.q(MY_BATCHES_SQL);
-    const subjects = admin ? await db.q(`select id, name from public.subjects where institute_id = $1 order by name`, [inst]) : [];
+    const [rows, batches, subjects] = await Promise.all([
+      db.q<{ total_count: number }>(
+        `select h.id, h.title, h.description, h.assigned_date, h.due_at, h.batch_id, h.subject_id,
+                json_build_object('id', b.id, 'name', b.name, 'classes', case when c.id is null then null else json_build_object('name', c.name) end) as batches,
+                ${NAMED("sj")} as subjects,
+                coalesce((select json_agg(json_build_object('status', hs.status)) from public.homework_submissions hs where hs.homework_id = h.id), '[]') as homework_submissions,
+                count(*) over() as total_count
+           from public.homework h join public.batches b on b.id = h.batch_id left join public.classes c on c.id = b.class_id left join public.subjects sj on sj.id = h.subject_id
+          where h.institute_id = $1 and ($2::boolean or h.batch_id in (select public.my_batch_ids()))
+            and ($3::text is null or h.title ilike $3) and ($4::uuid is null or h.batch_id = $4) and ($5::uuid is null or h.subject_id = $5)
+          order by h.due_at desc, h.id limit $6 offset $7`,
+        [inst, admin, q ? like(q) : null, qs(req, "batch") ?? null, qs(req, "subject") ?? null, limit, offset],
+      ),
+      admin ? db.q(`select id, name from public.batches where institute_id = $1 and status = 'active' order by name`, [inst]) : db.q(MY_BATCHES_SQL),
+      admin ? db.q(`select id, name from public.subjects where institute_id = $1 order by name`, [inst]) : [],
+    ]);
     return { ...withCount(rows), batches, subjects };
   }),
 );
@@ -123,14 +125,16 @@ learningRouter.get(
   staff,
   h(async ({ req, db, ctx }) => {
     const id = z.uuid().parse(req.params.id);
-    const hw = await homeworkFor(db, ctx, id);
-    const students = await db.q<{ id: string; full_name: string; admission_no: string; sub_status: string | null; feedback: string | null }>(
-      `select s.id, s.full_name, s.admission_no, hs.status as sub_status, hs.feedback
-         from public.student_batches sb join public.students s on s.id = sb.student_id
-         left join public.homework_submissions hs on hs.homework_id = $2 and hs.student_id = s.id
-        where sb.batch_id = $1 and sb.status = 'active' and s.status = 'active' order by s.full_name`,
-      [hw.batch_id, id],
-    );
+    const [hw, students] = await Promise.all([
+      homeworkFor(db, ctx, id),
+      db.q<{ id: string; full_name: string; admission_no: string; sub_status: string | null; feedback: string | null }>(
+        `select s.id, s.full_name, s.admission_no, hs.status as sub_status, hs.feedback
+           from public.student_batches sb join public.students s on s.id = sb.student_id
+           left join public.homework_submissions hs on hs.homework_id = $1 and hs.student_id = s.id
+          where sb.batch_id = (select hw.batch_id from public.homework hw where hw.id = $1) and sb.status = 'active' and s.status = 'active' order by s.full_name`,
+        [id],
+      ),
+    ]);
     return {
       homeworkId: hw.id,
       title: hw.title,
@@ -180,7 +184,7 @@ learningRouter.get(
     const { limit, offset } = paging(req);
     const q = qs(req, "q");
     const admin = isAdmin(ctx);
-    const rows = await db.q<{ total_count: number }>(
+    const rowsQ = db.q<{ total_count: number }>(
       `select m.id, m.title, m.description, m.file_path, m.mime_type, m.size_bytes, m.visibility, m.is_active, m.created_at,
               ${NAMED("c")} as classes, ${NAMED("b")} as batches, ${NAMED("sj")} as subjects,
               case when p.id is null then null else json_build_object('full_name', p.full_name) end as profiles,
@@ -191,16 +195,20 @@ learningRouter.get(
         where m.institute_id = $1 and m.is_active
           and ($2::boolean or m.uploaded_by = $3 or m.batch_id in (select public.my_batch_ids()) or m.visibility in ('class', 'staff'))
           and ($4::text is null or m.title ilike $4) and ($5::uuid is null or m.class_id = $5) and ($6::uuid is null or m.batch_id = $6) and ($7::uuid is null or m.subject_id = $7)
-        order by m.created_at desc limit $8 offset $9`,
+        order by m.created_at desc, m.id limit $8 offset $9`,
       [inst, admin, ctx.userId, q ? like(q) : null, qs(req, "class") ?? null, qs(req, "batch") ?? null, qs(req, "subject") ?? null, limit, offset],
     );
-    if (!admin) return { ...withCount(rows), batches: await db.q(MY_BATCHES_SQL) };
-    return {
-      ...withCount(rows),
-      classes: await db.q(`select id, name from public.classes where institute_id = $1 and status = 'active' order by name`, [inst]),
-      batches: await db.q(`select id, name, class_id from public.batches where institute_id = $1 and status = 'active' order by name`, [inst]),
-      subjects: await db.q(`select id, name, class_id from public.subjects where institute_id = $1 order by name`, [inst]),
-    };
+    if (!admin) {
+      const [rows, batches] = await Promise.all([rowsQ, db.q(MY_BATCHES_SQL)]);
+      return { ...withCount(rows), batches };
+    }
+    const [rows, classes, batches, subjects] = await Promise.all([
+      rowsQ,
+      db.q(`select id, name from public.classes where institute_id = $1 and status = 'active' order by name`, [inst]),
+      db.q(`select id, name, class_id from public.batches where institute_id = $1 and status = 'active' order by name`, [inst]),
+      db.q(`select id, name, class_id from public.subjects where institute_id = $1 order by name`, [inst]),
+    ]);
+    return { ...withCount(rows), classes, batches, subjects };
   }),
 );
 
