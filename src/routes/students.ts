@@ -373,9 +373,10 @@ studentsRouter.get(
     const { limit, offset } = paging(req);
     const q = qs(req, "q");
     const batch = qs(req, "batch") ?? null;
-    const [rows, classes, batches] = await Promise.all([
+    const medium = qs(req, "medium") ?? null;
+    const [rows, classes, batches, mediums] = await Promise.all([
       db.q<{ total_count: number }>(
-        `select s.id, s.full_name, s.admission_no, s.phone, s.status, s.admission_date,
+        `select s.id, s.full_name, s.admission_no, s.phone, s.medium, s.status, s.admission_date,
                 case when c.id is null then null else json_build_object('name', c.name) end as classes,
                 coalesce((select json_agg(json_build_object('is_primary', ps.is_primary, 'guardians', json_build_object('full_name', g.full_name, 'phone', g.phone)))
                             from public.parent_students ps join public.guardians g on g.id = ps.guardian_id where ps.student_id = s.id), '[]') as parent_students,
@@ -388,13 +389,20 @@ studentsRouter.get(
             and ($2::text is null or s.full_name ilike $2 or s.admission_no ilike $2 or s.phone ilike $2)
             and ($3::uuid is null or s.class_id = $3) and ($4::text is null or s.status::text = $4)
             and ($5::uuid is null or exists (select 1 from public.student_batches sb where sb.student_id = s.id and sb.batch_id = $5 and sb.status = 'active'))
-          order by s.created_at desc, s.id limit $6 offset $7`,
-        [inst, q ? like(q) : null, qs(req, "class") ?? null, qs(req, "status") ?? null, batch, limit, offset],
+            and ($6::text is null or lower(s.medium) = lower($6))
+          order by s.created_at desc, s.id limit $7 offset $8`,
+        [inst, q ? like(q) : null, qs(req, "class") ?? null, qs(req, "status") ?? null, batch, medium, limit, offset],
       ),
       db.q(`select id, name from public.classes where institute_id = $1 order by sort_order, name`, [inst]),
       db.q(`select id, name from public.batches where institute_id = $1 and status = 'active' order by name`, [inst]),
+      db.q<{ medium: string }>(
+        `select distinct trim(medium) as medium from public.students
+          where institute_id = $1 and medium is not null and trim(medium) <> ''
+          order by medium`,
+        [inst],
+      ),
     ]);
-    return { ...withCount(rows), classes, batches };
+    return { ...withCount(rows), classes, batches, mediums: mediums.map((m) => m.medium) };
   }),
 );
 
@@ -656,14 +664,14 @@ studentsRouter.patch(
       .object({
         full_name: z.string().trim().min(1).max(100), date_of_birth: optStr, gender: z.enum(["", "male", "female", "other"]).nullish().transform((x) => x || null),
         blood_group: optStr, phone: optStr, email: optStr, address: optStr, city: optStr, state: optStr, pin_code: optStr, school_name: optStr,
-        class_id: z.string().nullish().transform((x) => x || null), subject_ids: z.array(z.uuid()).default([]), previous_academics: optStr,
+        medium: optStr, class_id: z.string().nullish().transform((x) => x || null), subject_ids: z.array(z.uuid()).default([]), previous_academics: optStr,
       })
       .parse(req.body);
     const r = await db.q(
       `update public.students set full_name = $3, date_of_birth = $4, gender = $5, blood_group = $6, phone = $7, email = $8, address = $9, city = $10,
-              state = $11, pin_code = $12, school_name = $13, class_id = $14, subject_ids = $15, previous_academics = $16
+              state = $11, pin_code = $12, school_name = $13, medium = $14, class_id = $15, subject_ids = $16, previous_academics = $17
         where id = $1 and institute_id = $2 returning id`,
-      [id, inst, v.full_name, v.date_of_birth, v.gender, v.blood_group, v.phone, v.email, v.address, v.city, v.state, v.pin_code, v.school_name, v.class_id, v.subject_ids, v.previous_academics],
+      [id, inst, v.full_name, v.date_of_birth, v.gender, v.blood_group, v.phone, v.email, v.address, v.city, v.state, v.pin_code, v.school_name, v.medium, v.class_id, v.subject_ids, v.previous_academics],
     );
     if (!r.length) throw notFound("Student not found.");
     return { message: "Student updated" };
