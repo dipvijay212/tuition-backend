@@ -6,6 +6,7 @@ import { requirePlatform } from "../middleware.js";
 import { like, paging, qs, withCount } from "../lib/route.js";
 import { forgetInstitute } from "../auth/sessions.js";
 import { FEATURES } from "../auth/context.js";
+import { createPortalPasswordLink } from "../auth/provision.js";
 
 /**
  * Platform (super admin) API: institutes, subscriptions (manual billing) and plans.
@@ -227,6 +228,23 @@ platformRouter.post("/institutes/:id/renew", async (req, res) => {
   });
   forgetInstitute(instId);
   res.json({ message: `Renewed until ${r.period_end}`, ...r });
+});
+
+/** One-hour link (shown to the platform admin, not emailed) where a new password for an institute admin can be set. */
+platformRouter.post("/institutes/:id/admins/:userId/password-link", async (req, res) => {
+  const instId = id(req);
+  const userId = z.uuid("Invalid id").parse(req.params.userId);
+  const admin = await sys.one<{ full_name: string | null; email: string | null; is_platform: boolean }>(
+    `select p.full_name, p.email, exists (select 1 from public.platform_admins pa where pa.user_id = p.id) as is_platform
+       from public.user_roles r join public.profiles p on p.id = r.user_id
+      where r.institute_id = $1 and r.user_id = $2 and r.role = 'admin'`,
+    [instId, userId],
+  );
+  if (!admin) throw notFound("This person is not an admin of this institute.");
+  if (admin.is_platform) throw badRequest("This login is also a platform admin. Its password can only be changed by its owner.");
+  const { link, expiresAt } = await createPortalPasswordLink(userId, instId);
+  await event(instId, actor(req), "admin_password_link", { name: admin.full_name, email: admin.email });
+  res.json({ link, expires_at: expiresAt.toISOString() });
 });
 
 // ---------- Plans ----------

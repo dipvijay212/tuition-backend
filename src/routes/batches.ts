@@ -177,9 +177,11 @@ batchesRouter.get(
       `select s.id, s.full_name as name, s.admission_no, c.name as class
          from public.students s left join public.classes c on c.id = s.class_id
         where s.institute_id = $1 and s.status = 'active'
+          -- Only students of the batch's own class.
+          and s.class_id = (select b.class_id from public.batches b where b.id = $2 and b.institute_id = $1)
           and ($3::text is null or s.full_name ilike $3 or s.admission_no ilike $3)
           and not exists (select 1 from public.student_batches sb where sb.batch_id = $2 and sb.student_id = s.id and sb.status = 'active')
-        order by s.full_name limit 20`,
+        order by s.full_name, s.admission_no limit 2000`,
       [inst, id, q ? like(q) : null],
     );
   }),

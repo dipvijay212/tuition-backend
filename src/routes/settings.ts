@@ -83,7 +83,7 @@ const POLICY_FIELDS = [
   "admission_prefix", "receipt_prefix", "default_due_day", "late_fee_enabled", "late_fee_type", "late_fee_value", "late_fee_grace_days", "receipt_footer",
   "excused_attendance_policy", "late_counts_as_present", "attendance_correction_hours", "notify_parent_on_absence", "results_require_approval",
   "allow_late_submission", "max_upload_mb", "fee_reminder_days_before", "fee_reminder_on_due", "fee_reminder_days_after", "email_enabled",
-  "min_password_length", "show_birthdays",
+  "min_password_length", "show_birthdays", "upi_id", "upi_payee_name",
 ] as const;
 
 const policySchema = z
@@ -109,6 +109,13 @@ const policySchema = z
     email_enabled: z.boolean(),
     min_password_length: z.number().int().min(8).max(64),
     show_birthdays: z.boolean(),
+    upi_id: z
+      .string()
+      .trim()
+      .nullish()
+      .transform((v) => v || null)
+      .refine((v) => v === null || /^[A-Za-z0-9._-]{2,255}@[A-Za-z][A-Za-z0-9]{1,63}$/.test(v), "Enter a valid UPI ID, e.g. shreeclasses@okaxis"),
+    upi_payee_name: z.string().trim().max(100).nullish().transform((v) => v || null),
   })
   .partial();
 

@@ -378,6 +378,24 @@ authRouter.post("/verify-link", async (req, res) => {
   res.json({ ...session, type: link.type });
 });
 
+/** Set a password with a link a platform admin generated (/set-password). Signs no one in; every existing session of the user ends. */
+authRouter.post("/set-password-by-link", async (req, res) => {
+  // Check the password first so a weak one does not use up the link.
+  const body = z.object({ token: z.string().min(10).max(200), password: passwordSchema(8) }).parse(req.body);
+  const link = await consumeEmailLink(body.token);
+  if (!link) throw new HttpError(400, "This link has expired or was already used. Ask for a new one.");
+  await sys.q(`update auth.users set encrypted_password = $2, updated_at = now() where id = $1`, [link.userId, await hashPassword(body.password)]);
+  await sys.q(`delete from auth.sessions where user_id = $1`, [link.userId]);
+  await sys.q(`update public.profiles set status = 'active' where id = $1 and status = 'pending_activation'`, [link.userId]);
+  await sys.q(`update public.memberships set status = 'active' where user_id = $1 and status = 'pending_activation'`, [link.userId]);
+  forgetUser(link.userId);
+  const who = await sys.one<{ email: string | null; code: string | null }>(
+    `select u.email, i.code from auth.users u left join public.institutes i on i.id = $2 where u.id = $1`,
+    [link.userId, link.instituteId],
+  );
+  res.json({ message: "Password changed. Sign in with the new password.", email: who?.email ?? null, institute_code: who?.code ?? null });
+});
+
 /** Set a new password for the signed-in user (after an invite/recovery link). */
 authRouter.post("/reset-password", authenticate, async (req, res) => {
   const { password } = z.object({ password: passwordSchema(8) }).parse(req.body);

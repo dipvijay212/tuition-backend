@@ -741,6 +741,77 @@ studentsRouter.post("/:id/photo", admin, upload.any(), async (req, res) => {
   res.json({ message: "Photo updated" });
 });
 
+// ---------- Parent logins in bulk (common-password mode) ----------
+/** Parents of active students (optionally one class) who have a mobile number but no login yet. */
+const MISSING_PARENT_LOGINS = `
+  select distinct g.id, g.full_name, g.phone, g.email
+    from public.guardians g
+    join public.parent_students ps on ps.guardian_id = g.id
+    join public.students s on s.id = ps.student_id and s.status = 'active'
+   where g.institute_id = $1 and g.profile_id is null and coalesce(g.phone, '') <> ''
+     and ($2::uuid is null or s.class_id = $2)`;
+
+/** How many parents still need a login, in total and per class. */
+studentsRouter.get("/parent-logins/summary", admin, async (req, res) => {
+  const ctx = ctxOf(req);
+  const inst = ctx.institute.id;
+  const policy = await parentLoginPolicy(inst);
+  const [classes, total] = await asUser(
+    ctx,
+    (db) =>
+      Promise.all([
+        db.q<{ id: string; name: string; missing: number }>(
+          `select c.id, c.name, count(distinct g.id)::int as missing
+             from public.classes c
+             left join public.students s on s.class_id = c.id and s.status = 'active'
+             left join public.parent_students ps on ps.student_id = s.id
+             left join public.guardians g on g.id = ps.guardian_id and g.profile_id is null and coalesce(g.phone, '') <> ''
+            where c.institute_id = $1
+            group by c.id, c.name order by c.name`,
+          [inst],
+        ),
+        db.one<{ n: number }>(`select count(*)::int as n from (${MISSING_PARENT_LOGINS}) x`, [inst, null]),
+      ]),
+    { read: true },
+  );
+  res.json({ institute_code: ctx.institute.code, mode: policy.mode, password_set: !!policy.passwordHash, total_missing: total?.n ?? 0, classes });
+});
+
+/**
+ * Creates common-password logins for up to `limit` parents without one, after the cursor (guardian id).
+ * The page calls it repeatedly with the returned cursor, so a long run never hits a request timeout
+ * and a parent that fails is not retried in the same run.
+ */
+studentsRouter.post("/parent-logins", admin, async (req, res) => {
+  const ctx = ctxOf(req);
+  const v = z
+    .object({ class_id: z.uuid().nullish().transform((x) => x ?? null), after: z.uuid().nullish().transform((x) => x ?? null), limit: z.number().int().min(1).max(50).default(20) })
+    .parse(req.body);
+  const policy = await parentLoginPolicy(ctx.institute.id);
+  if (policy.mode !== "common_password") throw badRequest("Bulk parent logins need the 'Common password' method in Settings → Parent portal.");
+  if (!policy.passwordHash) throw badRequest("Set the common parent password in Settings → Parent portal first.");
+  const batch = await asUser(ctx, (db) =>
+    db.q<{ id: string; full_name: string; phone: string; email: string | null }>(
+      `select * from (${MISSING_PARENT_LOGINS}) x where ($3::uuid is null or x.id > $3) order by x.id limit $4`,
+      [ctx.institute.id, v.class_id, v.after, v.limit + 1],
+    ),
+  );
+  const todo = batch.slice(0, v.limit);
+  let created = 0;
+  let linked = 0;
+  const failed: { name: string; phone: string; error: string }[] = [];
+  for (const p of todo) {
+    try {
+      const r = await provisionParentWithCommonPassword(ctx, { phone: p.phone, fullName: p.full_name, email: p.email, passwordHash: policy.passwordHash });
+      if (r.created) created++;
+      else linked++;
+    } catch (e) {
+      failed.push({ name: p.full_name, phone: p.phone, error: e instanceof HttpError ? e.message : "Could not create this login." });
+    }
+  }
+  res.json({ created, linked, failed, next: batch.length > v.limit ? todo[todo.length - 1].id : null });
+});
+
 /** Create (or resend) a student/parent login invitation. */
 studentsRouter.post("/family-login", admin, async (req, res) => {
   const ctx = ctxOf(req);

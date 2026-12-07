@@ -64,6 +64,15 @@ students use `Demo@1234` (the seed prints the list).
 - Attendance can't be recorded for a future date (also for admins), so parents never get false "absent" alerts.
 - Uploaded files are written **outside** database transactions (`putFile` uses its own connection for quota bookkeeping).
 
+## UPI pay links (migration `0020_upi_payments.sql`, `src/routes/pay.ts`)
+- No payment gateway. The admin sets the institute's UPI ID in Settings → Fees & policies.
+- WhatsApp reminders (`/admin/fees/reminders`) then include a pay link per student: `SITE_URL/pay/<token>`. The token is the
+  student id + expiry, signed with `PAY_LINK_SECRET` (falls back to `API_INTERNAL_KEY`); valid 60 days; nothing is stored.
+- The public page shows current dues, a "Pay with UPI" button (`upi://pay?...`) and a QR code. After paying, the parent
+  sends the UTR (`POST /pay/:token/claims`); admins get an in-app notification.
+- Admins confirm at `/admin/payments/upi`: approving calls `record_payment` (method UPI, reference = UTR), issues the
+  receipt and emails it; rejecting stores a reason the parent sees on the pay page. The same UTR can't be claimed twice.
+
 ## Fee reminders & late fees (migration `0016_fee_reminders.sql`, `src/jobs/fee-reminders.ts`)
 - Runs inside the API every 30 minutes; sends after `FEE_REMINDER_HOUR` (default 9) in each institute's timezone.
   Per-institute settings decide the days: *days before due*, *on the due date*, *days after due*.

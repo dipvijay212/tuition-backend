@@ -6,6 +6,8 @@ import { ctxOf, requireRole } from "../middleware.js";
 import { h, paging, qs, withCount } from "../lib/route.js";
 import { badRequest, notFound } from "../lib/errors.js";
 import { renderFeeReceiptEmail, sendEmail } from "../email/index.js";
+import { env } from "../env.js";
+import { payLink } from "../lib/pay-link.js";
 
 export const feesRouter = Router();
 feesRouter.use(requireRole("admin"));
@@ -64,6 +66,53 @@ feesRouter.get(
       ),
     ]);
     return { ...withCount(rows), unpaid };
+  }),
+);
+
+/**
+ * Students with open fees that are overdue or due within `days` (default 7; 0 = overdue and due today, -1 = overdue only),
+ * with their parents' phones, for sending reminders by hand on WhatsApp (click-to-chat links) and each student's UPI pay link.
+ */
+feesRouter.get(
+  "/whatsapp-reminders",
+  h(async ({ req, ctx, db, inst }) => {
+    const days = Math.min(365, Math.max(-1, Math.trunc(Number(qs(req, "days") ?? 7)) || 0));
+    const [info, rows] = await Promise.all([
+      db.one<{ name: string; code: string; phone: string | null; today: string; upi: boolean }>(
+        `select i.name, i.code, i.phone, to_char((now() at time zone $2)::date, 'YYYY-MM-DD') as today, st.upi_id is not null as upi
+           from public.institutes i join public.institute_settings st on st.institute_id = i.id where i.id = $1`,
+        [inst, ctx.timezone],
+      ),
+      db.q<{ id: string }>(
+        `with today as (select (now() at time zone $2)::date as d)
+         select s.id, s.full_name, s.admission_no, s.phone,
+                case when c.id is null then null else json_build_object('name', c.name) end as classes,
+                sum(o.net_amount - o.amount_paid) as balance,
+                min(o.due_date) as oldest_due,
+                json_agg(json_build_object('id', o.id, 'description', o.description, 'due_date', o.due_date, 'balance', o.net_amount - o.amount_paid)
+                         order by o.due_date, o.id) as items,
+                (select coalesce(json_agg(json_build_object('full_name', g.full_name, 'phone', g.phone, 'alt_phone', g.alt_phone,
+                                                            'relationship', ps.relationship, 'is_primary', ps.is_primary)
+                                          order by ps.is_primary desc, g.full_name), '[]'::json)
+                   from public.parent_students ps join public.guardians g on g.id = ps.guardian_id where ps.student_id = s.id) as guardians
+           from public.fee_obligations o
+           join public.students s on s.id = o.student_id and s.status = 'active'
+           left join public.classes c on c.id = s.class_id
+          cross join today
+          where o.institute_id = $1 and o.status in ('unpaid', 'partially_paid') and o.net_amount > o.amount_paid
+            and o.due_date <= today.d + $3::int
+          group by s.id, c.id
+          order by min(o.due_date), s.full_name, s.id`,
+        [inst, ctx.timezone, days],
+      ),
+    ]);
+    return {
+      institute: { name: info?.name ?? "", phone: info?.phone ?? null },
+      today: info?.today,
+      portalLink: `${env.siteUrl}/login?code=${encodeURIComponent(info?.code ?? "")}`,
+      // With a UPI ID set, each student gets a pay link (pay page with UPI button + QR); otherwise the portal link is used.
+      rows: rows.map((r) => ({ ...r, pay_link: info?.upi ? payLink(r.id) : null })),
+    };
   }),
 );
 
@@ -143,33 +192,102 @@ feesRouter.post("/payments", async (req, res) => {
   res.json({ message: `Payment of ₹${v.amount} recorded! Receipt: ${result.receipt_no ?? ""}`, ...result });
 
   // Receipt email (best effort, after responding).
-  if (!result.duplicate) {
-    void (async () => {
-      const info = await asSystem((db) =>
-        db.one<{ snapshot: Snapshot; institute_id: string; emails: string[] | null }>(
-          `select r.snapshot, r.institute_id,
-                  (select array_agg(distinct e) from (
-                     select s.email as e from public.students s where s.id = $2 and s.email is not null
-                     union select g.email from public.parent_students ps join public.guardians g on g.id = ps.guardian_id where ps.student_id = $2 and g.email is not null) x) as emails
-             from public.receipts r where r.payment_id = $1`,
-          [result.payment_id, v.student_id],
-        ),
-      );
-      if (!info?.emails?.length) return;
-      const snap = info.snapshot ?? {};
-      const tpl = renderFeeReceiptEmail({
-        instituteName: snap.institute?.name,
-        studentName: snap.student?.name ?? "Student",
-        admissionNo: snap.student?.admission_no ?? "",
-        receiptNo: result.receipt_no,
-        paymentDate: snap.payment_date ?? v.payment_date,
-        amount: snap.amount ?? v.amount,
-        paymentMethod: snap.method ?? v.method,
-        reference: snap.reference ?? v.reference ?? undefined,
-        remainingBalance: snap.remaining_balance,
-        items: snap.items,
-      });
-      await sendEmail({ to: info.emails, subject: tpl.subject, html: tpl.html, text: tpl.text, instituteId: info.institute_id });
-    })().catch((e) => console.error("[fees] receipt email failed", e));
-  }
+  if (!result.duplicate) emailReceipt(result.payment_id, result.receipt_no, v.student_id, { payment_date: v.payment_date, amount: v.amount, method: v.method, reference: v.reference });
 });
+
+/** Emails the receipt to the student and linked parents. Best effort; never throws. */
+function emailReceipt(paymentId: string, receiptNo: string, studentId: string, fallback: { payment_date: string; amount: number; method: string; reference?: string | null }) {
+  void (async () => {
+    const info = await asSystem((db) =>
+      db.one<{ snapshot: Snapshot; institute_id: string; emails: string[] | null }>(
+        `select r.snapshot, r.institute_id,
+                (select array_agg(distinct e) from (
+                   select s.email as e from public.students s where s.id = $2 and s.email is not null
+                   union select g.email from public.parent_students ps join public.guardians g on g.id = ps.guardian_id where ps.student_id = $2 and g.email is not null) x) as emails
+           from public.receipts r where r.payment_id = $1`,
+        [paymentId, studentId],
+      ),
+    );
+    if (!info?.emails?.length) return;
+    const snap = info.snapshot ?? {};
+    const tpl = renderFeeReceiptEmail({
+      instituteName: snap.institute?.name,
+      studentName: snap.student?.name ?? "Student",
+      admissionNo: snap.student?.admission_no ?? "",
+      receiptNo,
+      paymentDate: snap.payment_date ?? fallback.payment_date,
+      amount: snap.amount ?? fallback.amount,
+      paymentMethod: snap.method ?? fallback.method,
+      reference: snap.reference ?? fallback.reference ?? undefined,
+      remainingBalance: snap.remaining_balance,
+      items: snap.items,
+    });
+    await sendEmail({ to: info.emails, subject: tpl.subject, html: tpl.html, text: tpl.text, instituteId: info.institute_id });
+  })().catch((e) => console.error("[fees] receipt email failed", e));
+}
+
+// ---------- UPI payments sent by parents from the pay link (see routes/pay.ts) ----------
+
+feesRouter.get(
+  "/upi-claims",
+  h(async ({ req, db, inst }) => {
+    const { limit, offset } = paging(req);
+    const status = z.enum(["pending", "approved", "rejected", "all"]).catch("pending").parse(qs(req, "status") ?? "pending");
+    const rows = await db.q<{ total_count: number }>(
+      `select u.id, u.amount, u.utr, u.payer_name, u.status, u.review_note, u.created_at, u.reviewed_at,
+              (select json_build_object('receipt_no', r.receipt_no) from public.receipts r where r.payment_id = u.payment_id limit 1) as receipt,
+              (select coalesce(sum(o.net_amount - o.amount_paid), 0) from public.fee_obligations o
+                where o.student_id = u.student_id and o.status in ('unpaid', 'partially_paid')) as outstanding,
+              ${STUDENT_JSON}, count(*) over() as total_count
+         from public.upi_payment_claims u
+         join public.students s on s.id = u.student_id left join public.classes c on c.id = s.class_id
+        where u.institute_id = $1 and ($2 = 'all' or u.status = $2)
+        order by (u.status = 'pending') desc, u.created_at desc, u.id limit $3 offset $4`,
+      [inst, status, limit, offset],
+    );
+    const pending = await db.one<{ n: number }>(`select count(*)::int as n from public.upi_payment_claims where institute_id = $1 and status = 'pending'`, [inst]);
+    return { ...withCount(rows), pending: pending?.n ?? 0 };
+  }),
+);
+
+/** Approve: records the payment (method UPI, reference = UTR), issues the receipt and emails it. */
+feesRouter.post("/upi-claims/:id/approve", async (req, res) => {
+  const ctx = ctxOf(req);
+  const id = z.uuid().parse(req.params.id);
+  const result = await asUser(ctx, async (db) => {
+    const claim = await db.one<{ student_id: string; amount: number; utr: string; status: string; payer_name: string | null; paid_on: string }>(
+      `select student_id, amount, utr, status, payer_name,
+              to_char((created_at at time zone $2)::date, 'YYYY-MM-DD') as paid_on
+         from public.upi_payment_claims where id = $1 and institute_id = $3 for update`,
+      [id, ctx.timezone, ctx.institute.id],
+    );
+    if (!claim) throw notFound("Payment not found.");
+    if (claim.status !== "pending") throw badRequest(`This payment was already ${claim.status}.`);
+    const r = await db.one<{ r: { payment_id: string; receipt_no: string; duplicate?: boolean } }>(
+      `select public.record_payment($1, $2, $3, 'upi', $4, $5, null, $6) as r`,
+      [claim.student_id, claim.amount, claim.paid_on, claim.utr, `Paid by parent via UPI pay link${claim.payer_name ? ` (${claim.payer_name})` : ""}`, `upi-claim:${id}`],
+    );
+    await db.q(
+      `update public.upi_payment_claims set status = 'approved', payment_id = $2, reviewed_by = $3, reviewed_at = now() where id = $1`,
+      [id, r!.r.payment_id, ctx.userId],
+    );
+    return { ...r!.r, student_id: claim.student_id, amount: claim.amount, utr: claim.utr, paid_on: claim.paid_on };
+  });
+  res.json({ message: `Payment of ₹${result.amount} confirmed. Receipt: ${result.receipt_no}`, payment_id: result.payment_id, receipt_no: result.receipt_no });
+  if (!result.duplicate) emailReceipt(result.payment_id, result.receipt_no, result.student_id, { payment_date: result.paid_on, amount: result.amount, method: "upi", reference: result.utr });
+});
+
+feesRouter.post(
+  "/upi-claims/:id/reject",
+  h(async ({ req, ctx, db, inst }) => {
+    const id = z.uuid().parse(req.params.id);
+    const { note } = z.object({ note: z.string().trim().min(1, "Write a short reason").max(300) }).parse(req.body);
+    const r = await db.q(
+      `update public.upi_payment_claims set status = 'rejected', review_note = $3, reviewed_by = $4, reviewed_at = now()
+        where id = $1 and institute_id = $2 and status = 'pending' returning id`,
+      [id, inst, note, ctx.userId],
+    );
+    if (!r.length) throw badRequest("This payment is not waiting for confirmation.");
+    return { message: "Payment marked as not received" };
+  }),
+);

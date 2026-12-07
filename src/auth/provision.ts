@@ -22,6 +22,25 @@ export async function createEmailLink(userId: string, type: LinkType, instituteI
   return `${env.siteUrl}/auth/callback?token=${encodeURIComponent(token)}&type=${type}`;
 }
 
+/**
+ * Password link made by a platform admin and shown on screen (not emailed). It opens /set-password,
+ * which sets the password without signing anyone in. Older unused recovery links for the user stop working.
+ */
+export async function createPortalPasswordLink(userId: string, instituteId: string) {
+  const token = newToken();
+  const expiresAt = new Date(Date.now() + LINK_TTL.recovery);
+  await asSystem(async (db) => {
+    await db.q(`update auth.one_time_tokens set used_at = now() where user_id = $1 and token_type = 'recovery' and used_at is null`, [userId]);
+    await db.q(`insert into auth.one_time_tokens (user_id, token_type, token_hash, expires_at, institute_id) values ($1, 'recovery', $2, $3, $4)`, [
+      userId,
+      hashToken(token),
+      expiresAt,
+      instituteId,
+    ]);
+  });
+  return { link: `${env.siteUrl}/set-password?token=${encodeURIComponent(token)}`, expiresAt };
+}
+
 /** Consumes a link token. Returns the user, link type and institute, or null when invalid/expired/used. */
 export async function consumeEmailLink(token: string) {
   const row = await sys.one<{ user_id: string; token_type: LinkType; institute_id: string | null }>(

@@ -20,6 +20,7 @@ import { feesRouter } from "./routes/fees.js";
 import { examsRouter } from "./routes/exams.js";
 import { learningRouter } from "./routes/learning.js";
 import { cronRouter } from "./routes/cron.js";
+import { payRouter } from "./routes/pay.js";
 
 export function createApp() {
   const app = express();
@@ -37,6 +38,7 @@ export function createApp() {
   app.use(requireInternalKey);
   app.use("/auth", authRouter);
   app.use("/files", filesRouter); // signed URLs; no session needed
+  app.use("/pay", payRouter); // parents' pay links (signed token); no session needed
 
   // Everything below requires a signed-in user.
   app.use(authenticate);
